@@ -12,6 +12,8 @@ jobs:
           #include <pl/Input.hpp>
           #include <jni.h>
           #include <dlfcn.h>
+          #include <android/log.h>
+          #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "autoclicker", __VA_ARGS__)
           #include <algorithm>
           #include <atomic>
           #include <chrono>
@@ -49,10 +51,33 @@ jobs:
             return vm;
           }
 
+          jobject findActivity(JNIEnv *env) {
+            jclass at = env->FindClass("android/app/ActivityThread");
+            jmethodID cur = env->GetStaticMethodID(at, "currentActivityThread", "()Landroid/app/ActivityThread;");
+            jobject thread = cur ? env->CallStaticObjectMethod(at, cur) : nullptr;
+            jfieldID mapId = env->GetFieldID(at, "mActivities", "Landroid/util/ArrayMap;");
+            if (env->ExceptionCheck() || !thread || !mapId) { env->ExceptionClear(); return nullptr; }
+            jobject map = env->GetObjectField(thread, mapId);
+            jclass mapCls = env->FindClass("android/util/ArrayMap");
+            jmethodID size = env->GetMethodID(mapCls, "size", "()I");
+            jmethodID valueAt = env->GetMethodID(mapCls, "valueAt", "(I)Ljava/lang/Object;");
+            int n = env->CallIntMethod(map, size);
+            for (int i = 0; i < n; ++i) {
+              jobject rec = env->CallObjectMethod(map, valueAt, i);
+              jclass rc = env->GetObjectClass(rec);
+              jfieldID paused = env->GetFieldID(rc, "paused", "Z");
+              jfieldID act = env->GetFieldID(rc, "activity", "Landroid/app/Activity;");
+              if (env->ExceptionCheck()) { env->ExceptionClear(); return nullptr; }
+              if (!env->GetBooleanField(rec, paused)) return env->GetObjectField(rec, act);
+            }
+            return nullptr;
+          }
+
           void clicker() {
             JavaVM *vm = findVm();
             JNIEnv *env = nullptr;
-            if (!vm || vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+            if (!vm || vm->AttachCurrentThread(&env, nullptr) != JNI_OK) { LOG("no JavaVM"); return; }
+            LOG("click thread started");
 
             jclass instCls = env->FindClass("android/app/Instrumentation");
             jclass keyCls = env->FindClass("android/view/KeyEvent");
@@ -62,13 +87,26 @@ jobs:
             jmethodID ctor = env->GetMethodID(keyCls, "<init>", "(JJIIIIIIII)V");
             jmethodID now = env->GetStaticMethodID(clockCls, "uptimeMillis", "()J");
 
+            bool logged = false;
             auto key = [&](int action, jlong down) {
+              env->PushLocalFrame(32);
               jlong t = env->CallStaticLongMethod(clockCls, now);
               jobject ev = env->NewObject(keyCls, ctor, down, t, (jint)action, (jint)KEY_Q,
                                           (jint)0, (jint)0, (jint)-1, (jint)0, (jint)0, (jint)0x101);
-              env->CallVoidMethod(inst, send, ev);
-              if (env->ExceptionCheck()) env->ExceptionClear();
-              env->DeleteLocalRef(ev);
+              jobject activity = findActivity(env);
+              if (activity) {
+                jclass ac = env->GetObjectClass(activity);
+                jmethodID dispatch = env->GetMethodID(ac, "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z");
+                jboolean ok = env->CallBooleanMethod(activity, dispatch, ev);
+                if (action == 0 && !logged) { LOG("sent Q to activity, handled=%d", ok); logged = true; }
+                env->DeleteLocalRef(ac);
+                env->DeleteLocalRef(activity);
+              } else {
+                if (!logged) { LOG("no activity, using fallback"); logged = true; }
+                env->CallVoidMethod(inst, send, ev);
+              }
+              if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+              env->PopLocalFrame(nullptr);
             };
 
             std::mt19937 rng{std::random_device{}()};
@@ -113,6 +151,7 @@ jobs:
               if (!mInput) {
                 pl::input::registerKeyCallback([](const pl::input::KeyEvent &e) {
                   if (e.keyCode != VOLUME_DOWN || !gEnabled) return false;
+                  if (gHeld != e.isKeyDown) LOG("volume %s", e.isKeyDown ? "down" : "up");
                   gHeld = e.isKeyDown;
                   return true;
                 });
@@ -160,7 +199,7 @@ jobs:
             GIT_TAG main)
           FetchContent_MakeAvailable(preloader_android)
           add_library(autoclicker SHARED main.cpp)
-          target_link_libraries(autoclicker PRIVATE preloader)
+          target_link_libraries(autoclicker PRIVATE preloader log)
           EOF_FILE
           cat > manifest.json <<'EOF_FILE'
           {
@@ -168,7 +207,7 @@ jobs:
             "id": "autoclicker",
             "name": "AutoClicker",
             "author": "me",
-            "version": "0.1.2",
+            "version": "0.1.3",
             "entry": "libautoclicker.so",
             "minecraft_versions": [],
             "overwrite_files": [],
