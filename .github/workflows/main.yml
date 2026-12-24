@@ -425,4 +425,24 @@ jobs:
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;28.2.13676358" > /dev/null || true
           NDK=$ANDROID_HOME/ndk/28.2.13676358
           run() {
-            if ! "$@" > log.txt 2
+            if ! "$@" > log.txt 2&1; then
+              cat log.txt
+              grep -iE -A2 "error|fatal" log.txt | head -9 | while read -r l; do echo "::error::$l"; done
+              exit 1
+            fi
+            cat log.txt
+          }
+          run cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-31 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-include stdlib.h"
+          find build/_deps -name ModMenu.hpp -exec cat {} + || true
+          run cmake --build build -j4 --target autoclicker autoclicker_pc
+          for m in autoclicker autoclicker_pc; do
+            if $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm -D build/lib$m.so | grep __hash_memory; then exit 1; fi
+            mkdir -p out/$m
+            cp build/lib$m.so out/$m/
+            cp $m.json out/$m/manifest.json
+            (cd out && zip -r ../$m.levipack $m)
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: autoclicker
+          path: "*.levipack"
