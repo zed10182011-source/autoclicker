@@ -33,16 +33,18 @@ jobs:
           std::thread gThread;
           std::filesystem::path gFile;
 
-          const char *BUTTON = "autoclicker.button";
-          std::atomic<bool> gToggled{false};
+          const char *BUTTON = "autoclicker.button2";
+          std::atomic<bool> gToggled{false}, gTap{true};
 
           void save() {
-              std::ofstream(gFile) << gCps << ' ' << gSpread << ' ' << gRandom;
+              std::ofstream(gFile) << gCps << ' ' << gSpread << ' ' << gRandom << ' ' << gTap;
           }
           void load_settings() {
             std::ifstream in(gFile);
             int c, s; bool r;
             if (in >> c >> s >> r) { gCps = c; gSpread = s; gRandom = r; }
+            bool t;
+            if (in >> t) gTap = t;
           }
 
           JavaVM *findVm() {
@@ -169,12 +171,14 @@ jobs:
                     gEnabled = on;
                     if (!on) { gHeld = false; gToggled = false; }
                   })
+                  .config("tap", "Tap to toggle", pl::modmenu::ConfigType::Toggle, gTap ? "true" : "false", "", "")
                   .config("cps", "CPS", pl::modmenu::ConfigType::SliderInt, std::to_string(gCps.load()), "5", "200")
                   .config("random", "Random CPS", pl::modmenu::ConfigType::Toggle, gRandom ? "true" : "false", "", "")
                   .config("spread", "Spread +/-", pl::modmenu::ConfigType::SliderInt, std::to_string(gSpread.load()), "0", "50")
                   .onConfigChanged([](auto, auto key, auto value) {
                     std::string k(key), v(value);
-                    if (k == "cps") gCps = std::atoi(v.c_str());
+                    if (k == "tap") { gTap = (v == "true" || v == "1"); gToggled = false; }
+                    else if (k == "cps") gCps = std::atoi(v.c_str());
                     else if (k == "spread") gSpread = std::atoi(v.c_str());
                     else if (k == "random") gRandom = (v == "true" || v == "1");
                     save();
@@ -185,10 +189,19 @@ jobs:
                   .moduleId(ID)
                   .label("AC")
                   .androidKeyCode(0)
-                  .behavior(pl::modmenu::ButtonBehavior::Toggle)
+                  .behavior(pl::modmenu::ButtonBehavior::Hold)
+                  .sizeScale(1.0f, 1.0f)
+                  .styleColors(0xFF303030, 0xFF2E7D32, 0xFFFFFFFF)
+                  .textColor(0xFFFFFFFF)
+                  .svgIcon("<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'>"
+                           "<circle cx='32' cy='32' r='28' fill='#303030' stroke='#ffffff' stroke-width='6'/>"
+                           "<circle cx='32' cy='32' r='10' fill='#ffffff'/></svg>")
                   .onEvent([](std::string_view, pl::modmenu::ButtonEvent event, float value) {
                     LOG("button event=%d value=%.2f", static_cast<int>(event), value);
-                    gToggled = gEnabled && value > 0.5f;
+                    if (event == pl::modmenu::ButtonEvent::Down)
+                      gToggled = gEnabled && (!gTap || !gToggled);
+                    else if (event == pl::modmenu::ButtonEvent::Up && !gTap)
+                      gToggled = false;
                   })
                   .registerButton();
               if (!gRun.exchange(true)) gThread = std::thread(clicker);
@@ -226,7 +239,7 @@ jobs:
             "id": "autoclicker",
             "name": "AutoClicker",
             "author": "me",
-            "version": "0.2.1",
+            "version": "0.2.2",
             "entry": "libautoclicker.so",
             "minecraft_versions": [],
             "overwrite_files": [],
@@ -238,9 +251,6 @@ jobs:
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;28.2.13676358" > /dev/null || true
           NDK=$ANDROID_HOME/ndk/28.2.13676358
           cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-31 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-include stdlib.h"
-          echo "===== ModMenu.hpp ====="
-          cat "$(find build/_deps -path '*include/pl/ModMenu.hpp' | head -n1)"
-          echo "===== END ====="
           cmake --build build --target autoclicker -j4
           mkdir -p out/autoclicker
           if $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm -D build/libautoclicker.so | grep __hash_memory; then exit 1; fi
