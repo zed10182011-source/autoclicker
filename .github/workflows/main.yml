@@ -425,7 +425,7 @@ jobs:
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;28.2.13676358" > /dev/null || true
           NDK=$ANDROID_HOME/ndk/28.2.13676358
           run() {
-            if ! "$@" > log.txt 2&1; then
+            if ! "$@" > log.txt 2>&1; then
               cat log.txt
               grep -iE -A2 "error|fatal" log.txt | head -9 | while read -r l; do echo "::error::$l"; done
               exit 1
