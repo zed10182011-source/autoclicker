@@ -424,4 +424,5 @@ jobs:
         run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;28.2.13676358" > /dev/null || true
           NDK=$ANDROID_HOME/ndk/28.2.13676358
-          cmake -S . -B build -DCMAKE_TOOLCHAIN_FIL
+          run() {
+            if ! "$@" > log.txt 2
