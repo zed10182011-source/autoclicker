@@ -165,9 +165,10 @@ jobs:
           cat > manifest.json <<'EOF_FILE'
           {
             "type": "preload-native",
+            "id": "autoclicker",
             "name": "AutoClicker",
             "author": "me",
-            "version": "0.1.0",
+            "version": "0.1.2",
             "entry": "libautoclicker.so",
             "minecraft_versions": [],
             "overwrite_files": [],
@@ -176,9 +177,12 @@ jobs:
           EOF_FILE
       - name: Build
         run: |
-          cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-31 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-include stdlib.h"
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;28.2.13676358" > /dev/null || true
+          NDK=$ANDROID_HOME/ndk/28.2.13676358
+          cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-31 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-include stdlib.h"
           cmake --build build --target autoclicker -j4
           mkdir -p out/autoclicker
+          if $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm -D build/libautoclicker.so | grep __hash_memory; then exit 1; fi
           cp manifest.json build/libautoclicker.so out/autoclicker/
           cd out && zip -r ../autoclicker.levipack autoclicker
       - uses: actions/upload-artifact@v4
