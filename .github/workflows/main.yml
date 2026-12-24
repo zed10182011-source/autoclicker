@@ -1,230 +1,263 @@
-#include <pl/Mod.hpp>
-#include <pl/ModMenu.hpp>
-#include <pl/Input.hpp>
-#include <jni.h>
-#include <dlfcn.h>
-#include <android/log.h>
-#define LOG(...) __android_log_print(ANDROID_LOG_INFO, "autoclicker", __VA_ARGS__)
-#include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <cstdlib>
-#include <filesystem>
-#include <fstream>
-#include <random>
-#include <string>
-#include <vector>
-#include <thread>
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write sources
+        run: |
+          cat > main.cpp <<'EOF_FILE'
+          #include <pl/Mod.hpp>
+          #include <pl/ModMenu.hpp>
+          #include <pl/Input.hpp>
+          #include <jni.h>
+          #include <dlfcn.h>
+          #include <android/log.h>
+          #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "autoclicker", __VA_ARGS__)
+          #include <algorithm>
+          #include <atomic>
+          #include <chrono>
+          #include <cstdlib>
+          #include <filesystem>
+          #include <fstream>
+          #include <random>
+          #include <string>
+          #include <vector>
+          #include <thread>
 
-namespace {
-constexpr int VOLUME_DOWN = 25;
-constexpr int KEY_Q = 45;
-const char *ID = "autoclicker.main";
+          namespace {
+          constexpr int VOLUME_DOWN = 25;
+          constexpr int KEY_Q = 45;
+          const char *ID = "autoclicker.main";
 
-std::atomic<int> gCps{15}, gSpread{3};
-std::atomic<bool> gRandom{true}, gEnabled{true}, gHeld{false}, gRun{false};
-std::atomic<int> gOpacity{200};  // 0-255, 控制按钮透明度
-std::atomic<int> gBindMode{0};   // 0=Q, 1=左键, 2=右键, 3=鼠标中键
-std::thread gThread;
-std::filesystem::path gFile;
+          std::atomic<int> gCps{15}, gSpread{3};
+          std::atomic<bool> gRandom{true}, gEnabled{true}, gHeld{false}, gRun{false};
+          std::atomic<int> gOpacity{200};
+          std::thread gThread;
+          std::filesystem::path gFile;
 
-// 鼠标按键状态（PC 版用）
-std::atomic<bool> gMouseLeft{false}, gMouseRight{false}, gMouseMiddle{false};
+          // 鼠标按键状态（PC 版用，先记录 button 编号）
+          std::atomic<bool> gMouseLeft{false}, gMouseRight{false}, gMouseMiddle{false};
 
-JavaVM *findVm() {
-  void *lib = dlopen("libnativehelper.so", RTLD_NOW);
-  if (!lib) return nullptr;
-  using Fn = jint (*)(JavaVM **, jsize, jsize *);
-  auto fn = reinterpret_cast<Fn>(dlsym(lib, "JNI_GetCreatedJavaVMs"));
-  JavaVM *vm = nullptr; jsize n = 0;
-  if (!fn || fn(&vm, 1, &n) != JNI_OK || n < 1) return nullptr;
-  return vm;
-}
+          JavaVM *findVm() {
+            void *lib = dlopen("libnativehelper.so", RTLD_NOW);
+            if (!lib) return nullptr;
+            using Fn = jint (*)(JavaVM **, jsize, jsize *);
+            auto fn = reinterpret_cast<Fn>(dlsym(lib, "JNI_GetCreatedJavaVMs"));
+            JavaVM *vm = nullptr; jsize n = 0;
+            if (!fn || fn(&vm, 1, &n) != JNI_OK || n < 1) return nullptr;
+            return vm;
+          }
 
-jobject findActivity(JNIEnv *env) {
-  jclass at = env->FindClass("android/app/ActivityThread");
-  jmethodID cur = env->GetStaticMethodID(at, "currentActivityThread", "()Landroid/app/ActivityThread;");
-  jobject thread = cur ? env->CallStaticObjectMethod(at, cur) : nullptr;
-  jfieldID mapId = env->GetFieldID(at, "mActivities", "Landroid/util/ArrayMap;");
-  if (env->ExceptionCheck() || !thread || !mapId) { env->ExceptionClear(); return nullptr; }
-  jobject map = env->GetObjectField(thread, mapId);
-  jclass mapCls = env->FindClass("android/util/ArrayMap");
-  jmethodID size = env->GetMethodID(mapCls, "size", "()I");
-  jmethodID valueAt = env->GetMethodID(mapCls, "valueAt", "(I)Ljava/lang/Object;");
-  int n = env->CallIntMethod(map, size);
-  for (int i = 0; i < n; ++i) {
-    jobject rec = env->CallObjectMethod(map, valueAt, i);
-    jclass rc = env->GetObjectClass(rec);
-    jfieldID paused = env->GetFieldID(rc, "paused", "Z");
-    jfieldID act = env->GetFieldID(rc, "activity", "Landroid/app/Activity;");
-    if (env->ExceptionCheck()) { env->ExceptionClear(); return nullptr; }
-    if (!env->GetBooleanField(rec, paused)) return env->GetObjectField(rec, act);
-  }
-  return nullptr;
-}
+          jobject findActivity(JNIEnv *env) {
+            jclass at = env->FindClass("android/app/ActivityThread");
+            jmethodID cur = env->GetStaticMethodID(at, "currentActivityThread", "()Landroid/app/ActivityThread;");
+            jobject thread = cur ? env->CallStaticObjectMethod(at, cur) : nullptr;
+            jfieldID mapId = env->GetFieldID(at, "mActivities", "Landroid/util/ArrayMap;");
+            if (env->ExceptionCheck() || !thread || !mapId) { env->ExceptionClear(); return nullptr; }
+            jobject map = env->GetObjectField(thread, mapId);
+            jclass mapCls = env->FindClass("android/util/ArrayMap");
+            jmethodID size = env->GetMethodID(mapCls, "size", "()I");
+            jmethodID valueAt = env->GetMethodID(mapCls, "valueAt", "(I)Ljava/lang/Object;");
+            int n = env->CallIntMethod(map, size);
+            for (int i = 0; i < n; ++i) {
+              jobject rec = env->CallObjectMethod(map, valueAt, i);
+              jclass rc = env->GetObjectClass(rec);
+              jfieldID paused = env->GetFieldID(rc, "paused", "Z");
+              jfieldID act = env->GetFieldID(rc, "activity", "Landroid/app/Activity;");
+              if (env->ExceptionCheck()) { env->ExceptionClear(); return nullptr; }
+              if (!env->GetBooleanField(rec, paused)) return env->GetObjectField(rec, act);
+            }
+            return nullptr;
+          }
 
-// 点击线程：当前仍用 Q 作为可靠回退，后续可替换为 dispatchTouchEvent
-void clicker() {
-  JavaVM *vm = findVm();
-  JNIEnv *env = nullptr;
-  if (!vm || vm->AttachCurrentThread(&env, nullptr) != JNI_OK) { LOG("no JavaVM"); return; }
-  LOG("click thread started");
+          void clicker() {
+            JavaVM *vm = findVm();
+            JNIEnv *env = nullptr;
+            if (!vm || vm->AttachCurrentThread(&env, nullptr) != JNI_OK) { LOG("no JavaVM"); return; }
+            LOG("click thread started");
 
-  jclass instCls = env->FindClass("android/app/Instrumentation");
-  jclass keyCls = env->FindClass("android/view/KeyEvent");
-  jclass clockCls = env->FindClass("android/os/SystemClock");
-  jobject inst = env->NewObject(instCls, env->GetMethodID(instCls, "<init>", "()V"));
-  jmethodID send = env->GetMethodID(instCls, "sendKeySync", "(Landroid/view/KeyEvent;)V");
-  jmethodID ctor = env->GetMethodID(keyCls, "<init>", "(JJIIIIIIII)V");
-  jmethodID now = env->GetStaticMethodID(clockCls, "uptimeMillis", "()J");
+            jclass instCls = env->FindClass("android/app/Instrumentation");
+            jclass keyCls = env->FindClass("android/view/KeyEvent");
+            jclass clockCls = env->FindClass("android/os/SystemClock");
+            jobject inst = env->NewObject(instCls, env->GetMethodID(instCls, "<init>", "()V"));
+            jmethodID send = env->GetMethodID(instCls, "sendKeySync", "(Landroid/view/KeyEvent;)V");
+            jmethodID ctor = env->GetMethodID(keyCls, "<init>", "(JJIIIIIIII)V");
+            jmethodID now = env->GetStaticMethodID(clockCls, "uptimeMillis", "()J");
 
-  bool logged = false;
-  auto key = [&](int action, jlong down) {
-    env->PushLocalFrame(32);
-    jlong t = env->CallStaticLongMethod(clockCls, now);
-    jobject ev = env->NewObject(keyCls, ctor, down, t, (jint)action, (jint)KEY_Q,
-                                (jint)0, (jint)0, (jint)-1, (jint)0, (jint)0, (jint)0x101);
-    jobject activity = findActivity(env);
-    if (activity) {
-      jclass ac = env->GetObjectClass(activity);
-      jmethodID dispatch = env->GetMethodID(ac, "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z");
-      jboolean ok = env->CallBooleanMethod(activity, dispatch, ev);
-      if (action == 0 && !logged) { LOG("sent Q, handled=%d", ok); logged = true; }
-      env->DeleteLocalRef(ac);
-      env->DeleteLocalRef(activity);
-    } else {
-      if (!logged) { LOG("no activity, fallback"); logged = true; }
-      env->CallVoidMethod(inst, send, ev);
-    }
-    if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
-    env->PopLocalFrame(nullptr);
-  };
+            bool logged = false;
+            auto key = [&](int action, jlong down) {
+              env->PushLocalFrame(32);
+              jlong t = env->CallStaticLongMethod(clockCls, now);
+              jobject ev = env->NewObject(keyCls, ctor, down, t, (jint)action, (jint)KEY_Q,
+                                          (jint)0, (jint)0, (jint)-1, (jint)0, (jint)0, (jint)0x101);
+              jobject activity = findActivity(env);
+              if (activity) {
+                jclass ac = env->GetObjectClass(activity);
+                jmethodID dispatch = env->GetMethodID(ac, "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z");
+                jboolean ok = env->CallBooleanMethod(activity, dispatch, ev);
+                if (action == 0 && !logged) { LOG("sent Q, handled=%d", ok); logged = true; }
+                env->DeleteLocalRef(ac);
+                env->DeleteLocalRef(activity);
+              } else {
+                if (!logged) { LOG("no activity, fallback"); logged = true; }
+                env->CallVoidMethod(inst, send, ev);
+              }
+              if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+              env->PopLocalFrame(nullptr);
+            };
 
-  std::mt19937 rng{std::random_device{}()};
-  while (gRun) {
-    // 触发条件：音量键按住 或 任意鼠标键按住
-    bool active = gHeld || gMouseLeft || gMouseRight || gMouseMiddle;
-    if (!active || !gEnabled) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-      continue;
-    }
-    int cps = gCps;
-    int spread = gRandom ? gSpread.load() : 0;
-    if (spread > 0) cps += std::uniform_int_distribution<int>(-spread, spread)(rng);
-    cps = std::clamp(cps, 5, 200);
-    auto period = std::chrono::microseconds(1000000 / cps);
-    auto start = std::chrono::steady_clock::now();
-    jlong down = env->CallStaticLongMethod(clockCls, now);
-    key(0, down);
-    std::this_thread::sleep_until(start + period / 2);
-    key(1, down);
-    std::this_thread::sleep_until(start + period);
-  }
-  vm->DetachCurrentThread();
-}
+            std::mt19937 rng{std::random_device{}()};
+            while (gRun) {
+              bool active = gHeld || gMouseLeft || gMouseRight || gMouseMiddle;
+              if (!active || !gEnabled) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
+              }
+              int cps = gCps;
+              int spread = gRandom ? gSpread.load() : 0;
+              if (spread > 0) cps += std::uniform_int_distribution<int>(-spread, spread)(rng);
+              cps = std::clamp(cps, 5, 200);
+              auto period = std::chrono::microseconds(1000000 / cps);
+              auto start = std::chrono::steady_clock::now();
+              jlong down = env->CallStaticLongMethod(clockCls, now);
+              key(0, down);
+              std::this_thread::sleep_until(start + period / 2);
+              key(1, down);
+              std::this_thread::sleep_until(start + period);
+            }
+            vm->DetachCurrentThread();
+          }
 
-class AutoClicker {
-  ll::mod::NativeMod &mSelf;
-  bool mInput = false;
+          class AutoClicker {
+            ll::mod::NativeMod &mSelf;
+            bool mInput = false;
 
-public:
-  AutoClicker() : mSelf(*ll::mod::NativeMod::current()) {}
-  static AutoClicker &getInstance() { static AutoClicker i; return i; }
-  ll::mod::NativeMod &getSelf() const { return mSelf; }
+          public:
+            AutoClicker() : mSelf(*ll::mod::NativeMod::current()) {}
+            static AutoClicker &getInstance() { static AutoClicker i; return i; }
+            ll::mod::NativeMod &getSelf() const { return mSelf; }
 
-  bool load() {
-    std::filesystem::path dir(getSelf().getConfigDir());
-    std::filesystem::create_directories(dir);
-    gFile = dir / "settings.txt";
-    std::ifstream in(gFile);
-    int c, s, op, bm; bool r;
-    if (in >> c >> s >> r >> op >> bm) {
-      gCps = c; gSpread = s; gRandom = r; gOpacity = op; gBindMode = bm;
-    }
-    return true;
-  }
+            bool load() {
+              std::filesystem::path dir(getSelf().getConfigDir());
+              std::filesystem::create_directories(dir);
+              gFile = dir / "settings.txt";
+              std::ifstream in(gFile);
+              int c, s, op; bool r;
+              if (in >> c >> s >> r >> op) {
+                gCps = c; gSpread = s; gRandom = r; gOpacity = op;
+              }
+              return true;
+            }
 
-  bool enable() {
-    if (!mInput) {
-      // 音量下键：保留为移动端触发
-      pl::input::registerKeyCallback([](const pl::input::KeyEvent &e) {
-        if (e.keyCode != VOLUME_DOWN || !gEnabled) return false;
-        gHeld = e.isKeyDown;
-        LOG("volume %s", e.isKeyDown ? "down" : "up");
-        return true;
-      });
+            bool enable() {
+              if (!mInput) {
+                pl::input::registerKeyCallback([](const pl::input::KeyEvent &e) {
+                  if (e.keyCode != VOLUME_DOWN || !gEnabled) return false;
+                  gHeld = e.isKeyDown;
+                  LOG("volume %s", e.isKeyDown ? "down" : "up");
+                  return true;
+                });
 
-      // 鼠标事件：PC 版用，先记录 button 编号
-      pl::input::registerMouseCallback([](const pl::input::MouseEvent &e) {
-        LOG("mouse button=%d down=%d", e.button, e.isDown);
-        // 根据实际日志确认编号后，再映射到 gMouseLeft/Right/Middle
-        // 暂按常见映射：0=左, 1=右, 2=中
-        if (e.button == 0) gMouseLeft = e.isDown;
-        if (e.button == 1) gMouseRight = e.isDown;
-        if (e.button == 2) gMouseMiddle = e.isDown;
-        return false;  // 不消费，让游戏正常处理
-      });
+                pl::input::registerMouseCallback([](const pl::input::MouseEvent &e) {
+                  LOG("mouse button=%d down=%d", e.button, e.isDown);
+                  // 先记录编号，确认后再改映射
+                  if (e.button == 0) gMouseLeft = e.isDown;
+                  if (e.button == 1) gMouseRight = e.isDown;
+                  if (e.button == 2) gMouseMiddle = e.isDown;
+                  return false;
+                });
 
-      mInput = true;
-    }
+                mInput = true;
+              }
 
-    // 关键改动：用 ButtonBuilder 替代手绘 + 手摸
-    pl::modmenu::ButtonBuilder("autoclicker.float", "AutoClicker")
-        .modId(getSelf().getId())
-        .moduleId(ID)
-        .label("AC")
-        .behavior(pl::modmenu::ButtonBehavior::Hold)
-        .onEvent([](std::string_view, pl::modmenu::ButtonEvent ev, float) {
-          if (ev == pl::modmenu::ButtonEvent::Press)   gHeld = true;
-          if (ev == pl::modmenu::ButtonEvent::Release) gHeld = false;
-        })
-        .registerButton();
+              // 官方 ButtonBuilder，只支持 Click（单击触发一次）
+              pl::modmenu::ButtonBuilder("autoclicker.float", "AutoClicker")
+                  .modId(getSelf().getId())
+                  .moduleId(ID)
+                  .label("AC")
+                  .behavior(pl::modmenu::ButtonBehavior::Click)
+                  .registerButton();
 
-    pl::modmenu::ModuleBuilder(ID, "AutoClicker")
-        .modId(getSelf().getId())
-        .description("Hold button or mouse to auto-click")
-        .defaultEnabled(true)
-        .onToggle([](std::string_view, bool on) {
-          gEnabled = on;
-          if (!on) { gHeld = false; gMouseLeft = gMouseRight = gMouseMiddle = false; }
-        })
-        .config("cps", "CPS", pl::modmenu::ConfigType::SliderInt,
-                std::to_string(gCps.load()), "5", "200")
-        .config("random", "Random CPS", pl::modmenu::ConfigType::Toggle,
-                gRandom ? "true" : "false", "", "")
-        .config("spread", "Spread +/-", pl::modmenu::ConfigType::SliderInt,
-                std::to_string(gSpread.load()), "0", "50")
-        .config("opacity", "Button opacity", pl::modmenu::ConfigType::SliderInt,
-                std::to_string(gOpacity.load()), "0", "255")
-        .config("bind", "Click mode (0=Q,1=LMB,2=RMB,3=MMB)",
-                pl::modmenu::ConfigType::SliderInt,
-                std::to_string(gBindMode.load()), "0", "3")
-        .onConfigChanged([](auto, auto key, auto value) {
-          std::string k(key), v(value);
-          if (k == "cps") gCps = std::atoi(v.c_str());
-          else if (k == "spread") gSpread = std::atoi(v.c_str());
-          else if (k == "random") gRandom = (v == "true" || v == "1");
-          else if (k == "opacity") gOpacity = std::atoi(v.c_str());
-          else if (k == "bind") gBindMode = std::atoi(v.c_str());
-          // 保存
-          std::ofstream(gFile) << gCps << ' ' << gSpread << ' ' << gRandom
-                               << ' ' << gOpacity << ' ' << gBindMode;
-        })
-        .registerModule();
+              pl::modmenu::ModuleBuilder(ID, "AutoClicker")
+                  .modId(getSelf().getId())
+                  .description("Auto clicker for LeviLauncher")
+                  .defaultEnabled(true)
+                  .onToggle([](std::string_view, bool on) {
+                    gEnabled = on;
+                    if (!on) { gHeld = false; gMouseLeft = gMouseRight = gMouseMiddle = false; }
+                  })
+                  .config("cps", "CPS", pl::modmenu::ConfigType::SliderInt,
+                          std::to_string(gCps.load()), "5", "200")
+                  .config("random", "Random CPS", pl::modmenu::ConfigType::Toggle,
+                          gRandom ? "true" : "false", "", "")
+                  .config("spread", "Spread +/-", pl::modmenu::ConfigType::SliderInt,
+                          std::to_string(gSpread.load()), "0", "50")
+                  .config("opacity", "Button opacity", pl::modmenu::ConfigType::SliderInt,
+                          std::to_string(gOpacity.load()), "0", "255")
+                  .onConfigChanged([](auto, auto key, auto value) {
+                    std::string k(key), v(value);
+                    if (k == "cps") gCps = std::atoi(v.c_str());
+                    else if (k == "spread") gSpread = std::atoi(v.c_str());
+                    else if (k == "random") gRandom = (v == "true" || v == "1");
+                    else if (k == "opacity") gOpacity = std::atoi(v.c_str());
+                    std::ofstream(gFile) << gCps << ' ' << gSpread << ' ' << gRandom << ' ' << gOpacity;
+                  })
+                  .registerModule();
 
-    if (!gRun.exchange(true)) gThread = std::thread(clicker);
-    return true;
-  }
+              if (!gRun.exchange(true)) gThread = std::thread(clicker);
+              return true;
+            }
 
-  bool disable() {
-    gRun = false;
-    gHeld = gMouseLeft = gMouseRight = gMouseMiddle = false;
-    if (gThread.joinable()) gThread.join();
-    pl::modmenu::unregisterModule(ID);
-    return true;
-  }
-  bool unload() { return true; }
-};
-} // namespace
+            bool disable() {
+              gRun = false;
+              gHeld = gMouseLeft = gMouseRight = gMouseMiddle = false;
+              if (gThread.joinable()) gThread.join();
+              pl::modmenu::unregisterModule(ID);
+              return true;
+            }
+            bool unload() { return true; }
+          };
+          } // namespace
 
-PL_REGISTER_MOD(AutoClicker, AutoClicker::getInstance());
+          PL_REGISTER_MOD(AutoClicker, AutoClicker::getInstance());
+          EOF_FILE
+          cat > CMakeLists.txt <<'EOF_FILE'
+          cmake_minimum_required(VERSION 3.22)
+          project(autoclicker CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          include(FetchContent)
+          FetchContent_Declare(preloader_android
+            GIT_REPOSITORY https://github.com/LiteLDev/preloader-android.git
+            GIT_TAG main)
+          FetchContent_MakeAvailable(preloader_android)
+          add_library(autoclicker SHARED main.cpp)
+          target_link_libraries(autoclicker PRIVATE preloader log)
+          EOF_FILE
+          cat > manifest.json <<'EOF_FILE'
+          {
+            "type": "preload-native",
+            "id": "autoclicker",
+            "name": "AutoClicker",
+            "author": "me",
+            "version": "0.3.0",
+            "entry": "libautoclicker.so",
+            "minecraft_versions": [],
+            "overwrite_files": [],
+            "overwrite_folders": []
+          }
+          EOF_FILE
+      - name: Build
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;28.2.13676358" > /dev/null || true
+          NDK=$ANDROID_HOME/ndk/28.2.13676358
+          cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-31 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-include stdlib.h"
+          cmake --build build --target autoclicker -j4
+          mkdir -p out/autoclicker
+          if $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm -D build/libautoclicker.so | grep __hash_memory; then exit 1; fi
+          cp manifest.json build/libautoclicker.so out/autoclicker/
+          cd out && zip -r ../autoclicker.levipack autoclicker
+      - uses: actions/upload-artifact@v4
+        with:
+          name: autoclicker
+          path: autoclicker.levipack
