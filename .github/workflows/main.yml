@@ -13,6 +13,9 @@ jobs:
           #include <jni.h>
           #include <dlfcn.h>
           #include <android/log.h>
+          #include <android/looper.h>
+          #include <fcntl.h>
+          #include <unistd.h>
           #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "autoclicker", __VA_ARGS__)
           #include <algorithm>
           #include <atomic>
@@ -70,7 +73,10 @@ jobs:
             }
           }
 
+          void attachUi();
+
           void press(bool down) {
+            attachUi();
             if (down) gToggled = gEnabled && (!gTap || !gToggled);
             else if (!gTap) gToggled = false;
           }
@@ -84,8 +90,15 @@ jobs:
             static bool done = false; // no unregister API
             if (done) return;
             done = true;
+          #ifndef AC_PC
+            pl::input::registerTouchCallback([](const pl::input::TouchEvent &) {
+              attachUi();
+              return false;
+            });
+          #endif
           #ifdef AC_PC
             pl::input::registerTouchCallback([](const pl::input::TouchEvent &e) {
+              attachUi();
               int action = e.action & 0xff;
               if (action != 2) LOG("touch action=%d id=%d", action, e.pointerId);
               return false;
@@ -105,6 +118,7 @@ jobs:
             };
             static auto handle = input;
             pl::input::registerKeyCallback([](const pl::input::KeyEvent &e) {
+              attachUi();
               LOG("key code=%d down=%d", e.keyCode, e.isKeyDown);
                 // escape and volume up are never bound
               if (e.keyCode != 111 && e.keyCode != 24 &&
@@ -117,6 +131,7 @@ jobs:
               return false;
             });
             pl::input::registerMouseCallback([](const pl::input::MouseEvent &e) {
+              attachUi();
               LOG("mouse button=%d down=%d", e.button, e.isDown);
               // accept any button press, including code 0; releases of code 0 only if bound
                 if (e.button != 0 || e.isDown || (gBindType == 2 && gBindCode == 0))
@@ -265,13 +280,46 @@ jobs:
             env->PopLocalFrame(nullptr);
           }
 
-          void clicker() {
-            JavaVM *vm = findVm();
+          int gPipe[2] = {-1, -1};
+          std::atomic<bool> gUiReady{false};
+
+          // Runs on the UI thread: the only place where events are dispatched.
+          int onUiEvents(int fd, int, void *) {
+            static JavaVM *vm = findVm();
             JNIEnv *env = nullptr;
-            if (!vm || vm->AttachCurrentThread(&env, nullptr) != JNI_OK) { LOG("no JavaVM"); return; }
+            char cmd;
+            static jlong start = 0;
+            while (read(fd, &cmd, 1) == 1) {
+              if (!vm || vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) continue;
+              const bool down = cmd & 1, q = cmd & 2;
+              env->PushLocalFrame(8);
+              if (down) start = uptime(env);
+              send(env, q, down, start);
+              env->PopLocalFrame(nullptr);
+            }
+            return 1;
+          }
+
+          // Call from input/menu callbacks; does nothing off the UI thread.
+          void attachUi() {
+            if (gUiReady || gettid() != getpid() || gPipe[0] < 0) return;
+            ALooper *looper = ALooper_forThread();
+            if (looper && ALooper_addFd(looper, gPipe[0], ALOOPER_POLL_CALLBACK,
+                                        ALOOPER_EVENT_INPUT, onUiEvents, nullptr) == 1) {
+              gUiReady = true;
+              LOG("UI thread attached");
+            }
+          }
+
+          void post(bool q, bool down) {
+            const char cmd = (down ? 1 : 0) | (q ? 2 : 0);
+            if (write(gPipe[1], &cmd, 1) != 1) LOG("queue full");
+          }
+
+          void clicker() {
             std::mt19937 rng{std::random_device{}()};
             while (gRun) {
-              if (!gToggled || !gEnabled || gCaptureFrom != 0) {
+              if (!gUiReady || !gToggled || !gEnabled || gCaptureFrom != 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
               }
@@ -282,13 +330,11 @@ jobs:
               auto period = std::chrono::microseconds(1000000 / cps);
               auto begin = std::chrono::steady_clock::now();
               const bool q = gUseQ;
-              jlong start = uptime(env);
-              send(env, q, true, start);
+              post(q, true);
               std::this_thread::sleep_until(begin + period / 2);
-              send(env, q, false, start);
+              post(q, false);
               std::this_thread::sleep_until(begin + period);
             }
-            vm->DetachCurrentThread();
           }
 
           class AutoClicker {
@@ -309,7 +355,9 @@ jobs:
 
             bool enable() {
               gModId = getSelf().getId();
+              if (gPipe[0] < 0 && pipe2(gPipe, O_NONBLOCK | O_CLOEXEC) != 0) return false;
               registerInput();
+              attachUi();
               pl::modmenu::ModuleBuilder(ID, TITLE)
                   .modId(getSelf().getId())
                   .description("by zed (tg: ZedD1xy)")
@@ -319,7 +367,10 @@ jobs:
                     if (!on) { gToggled = false; gCaptureFrom = 0; }
                   })
           #ifdef AC_PC
-                  .config("capture", "Bind: press key/mouse after 1s", pl::modmenu::ConfigType::Toggle, "false", "", "")
+                  .config("capture", "Bind a keyboard key (after 1s)", pl::modmenu::ConfigType::Toggle, "false", "", "")
+                  .config("m1", "Bind: left mouse", pl::modmenu::ConfigType::Toggle, (gBindType == 2 && gBindCode == 1) ? "true" : "false", "", "")
+                  .config("m2", "Bind: right mouse", pl::modmenu::ConfigType::Toggle, (gBindType == 2 && gBindCode == 2) ? "true" : "false", "", "")
+                  .config("m3", "Bind: wheel click", pl::modmenu::ConfigType::Toggle, (gBindType == 2 && gBindCode == 3) ? "true" : "false", "", "")
                   .config("useq", "Use Q key instead", pl::modmenu::ConfigType::Toggle, gUseQ ? "true" : "false", "", "")
           #else
                   .config("alpha", "Button opacity", pl::modmenu::ConfigType::SliderInt, std::to_string(gAlpha.load()), "0", "100")
@@ -329,9 +380,16 @@ jobs:
                   .config("random", "Random CPS", pl::modmenu::ConfigType::Toggle, gRandom ? "true" : "false", "", "")
                   .config("spread", "Spread +/-", pl::modmenu::ConfigType::SliderInt, std::to_string(gSpread.load()), "0", "50")
                   .onConfigChanged([](auto, auto key, auto value) {
+                    attachUi();
                     std::string k(key), v(value);
                     const bool on = (v == "true" || v == "1");
-                    if (k == "capture") {
+                    if (k == "m1" || k == "m2" || k == "m3") {
+                      const int code = k[1] - '0';
+                      if (on) { gBindType = 2; gBindCode = code; gCaptureFrom = 0; LOG("bound mouse %d", code); }
+                      else if (gBindType == 2 && gBindCode == code) gBindType = 0;
+                      gToggled = false;
+                    }
+                    else if (k == "capture") {
           #ifdef AC_PC
                       gCaptureFrom = on ? nowMs() + 1000 : 0;
           #else
@@ -387,10 +445,10 @@ jobs:
             GIT_TAG main)
           FetchContent_MakeAvailable(preloader_android)
           add_library(autoclicker SHARED main.cpp)
-          target_link_libraries(autoclicker PRIVATE preloader log)
+          target_link_libraries(autoclicker PRIVATE preloader log android)
           add_library(autoclicker_pc SHARED main.cpp)
           target_compile_definitions(autoclicker_pc PRIVATE AC_PC)
-          target_link_libraries(autoclicker_pc PRIVATE preloader log)
+          target_link_libraries(autoclicker_pc PRIVATE preloader log android)
           EOF_FILE
           cat > autoclicker.json <<'EOF_FILE'
           {
@@ -398,7 +456,7 @@ jobs:
             "id": "autoclicker",
             "name": "ANDROMEDA CLICKER",
             "author": "zed (tg: ZedD1xy)",
-            "version": "0.5.2",
+            "version": "0.6.0",
             "entry": "libautoclicker.so",
             "minecraft_versions": [],
             "overwrite_files": [],
@@ -411,7 +469,7 @@ jobs:
             "id": "autoclicker_pc",
             "name": "ANDROMEDA CLICKER PC",
             "author": "zed (tg: ZedD1xy)",
-            "version": "0.5.2",
+            "version": "0.6.0",
             "entry": "libautoclicker_pc.so",
             "minecraft_versions": [],
             "overwrite_files": [],
