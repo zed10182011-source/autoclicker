@@ -33,48 +33,16 @@ jobs:
           std::thread gThread;
           std::filesystem::path gFile;
 
-          std::atomic<bool> gButton{true};
-          std::atomic<int> gBx{2000}, gBy{900}, gBs{180}, gPointer{-1};
-
-          void drawButton() {
-            std::vector<pl::modmenu::DrawCommand> list;
-            if (gButton && gEnabled) {
-              pl::modmenu::DrawCommand c{};
-              c.type = pl::modmenu::DrawCommandType::Image;
-              c.x = static_cast<float>(gBx.load());
-              c.y = static_cast<float>(gBy.load());
-              c.w = c.h = static_cast<float>(gBs.load());
-              c.imageId = "autoclicker.button";
-              list.push_back(c);
-            }
-            pl::modmenu::submitDrawCommands(ID, list);
-          }
-
-          void registerButtonImage() {
-            constexpr int N = 64;
-            std::vector<unsigned char> px(N * N * 4, 0);
-            for (int y = 0; y < N; ++y)
-              for (int x = 0; x < N; ++x) {
-                int dx = x - N / 2, dy = y - N / 2, d = dx * dx + dy * dy;
-                if (d > 31 * 31) continue;
-                unsigned char *p = &px[(y * N + x) * 4];
-                bool ring = d > 27 * 27 || d < 8 * 8;
-                p[0] = p[1] = p[2] = ring ? 255 : 40;
-                p[3] = ring ? 200 : 110;
-              }
-            pl::modmenu::registerImage("autoclicker.button", px, N, N);
-          }
+          const char *BUTTON = "autoclicker.button";
+          std::atomic<bool> gToggled{false};
 
           void save() {
-            std::ofstream(gFile) << gCps << ' ' << gSpread << ' ' << gRandom << ' '
-                                 << gButton << ' ' << gBx << ' ' << gBy << ' ' << gBs;
+              std::ofstream(gFile) << gCps << ' ' << gSpread << ' ' << gRandom;
           }
           void load_settings() {
             std::ifstream in(gFile);
             int c, s; bool r;
             if (in >> c >> s >> r) { gCps = c; gSpread = s; gRandom = r; }
-            int b, x, y, z;
-            if (in >> b >> x >> y >> z) { gButton = b != 0; gBx = x; gBy = y; gBs = z; }
           }
 
           JavaVM *findVm() {
@@ -147,7 +115,7 @@ jobs:
 
             std::mt19937 rng{std::random_device{}()};
             while (gRun) {
-              if ((!gHeld && gPointer < 0) || !gEnabled) {
+              if ((!gHeld && !gToggled) || !gEnabled) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
               }
@@ -191,37 +159,16 @@ jobs:
                   gHeld = e.isKeyDown;
                   return true;
                 });
-                pl::input::registerTouchCallback([](const pl::input::TouchEvent &e) {
-                  int action = e.action & 0xff;
-                  if (action == 0 || action == 5) {
-                    float x = static_cast<float>(gBx.load()), y = static_cast<float>(gBy.load());
-                    float size = static_cast<float>(gBs.load());
-                    bool inside = e.x >= x && e.x <= x + size && e.y >= y && e.y <= y + size;
-                    LOG("touch %.0f %.0f inside=%d", e.x, e.y, inside);
-                    if (!gButton || !gEnabled || !inside) return false;
-                    gPointer = e.pointerId;
-                    return true;
-                  }
-                  if (e.pointerId != gPointer) return false;
-                  if (action == 1 || action == 3 || action == 6) gPointer = -1;
-                  return true;
-                });
                 mInput = true;
               }
-              registerButtonImage();
               pl::modmenu::ModuleBuilder(ID, "AutoClicker")
                   .modId(getSelf().getId())
                   .description("Hold Volume Down to click Q")
                   .defaultEnabled(true)
                   .onToggle([](std::string_view, bool on) {
                     gEnabled = on;
-                    if (!on) { gHeld = false; gPointer = -1; }
-                    drawButton();
+                    if (!on) { gHeld = false; gToggled = false; }
                   })
-                  .config("button", "Screen button", pl::modmenu::ConfigType::Toggle, gButton ? "true" : "false", "", "")
-                  .config("bx", "Button X", pl::modmenu::ConfigType::SliderInt, std::to_string(gBx.load()), "0", "3000")
-                  .config("by", "Button Y", pl::modmenu::ConfigType::SliderInt, std::to_string(gBy.load()), "0", "2000")
-                  .config("bs", "Button size", pl::modmenu::ConfigType::SliderInt, std::to_string(gBs.load()), "60", "400")
                   .config("cps", "CPS", pl::modmenu::ConfigType::SliderInt, std::to_string(gCps.load()), "5", "200")
                   .config("random", "Random CPS", pl::modmenu::ConfigType::Toggle, gRandom ? "true" : "false", "", "")
                   .config("spread", "Spread +/-", pl::modmenu::ConfigType::SliderInt, std::to_string(gSpread.load()), "0", "50")
@@ -230,22 +177,28 @@ jobs:
                     if (k == "cps") gCps = std::atoi(v.c_str());
                     else if (k == "spread") gSpread = std::atoi(v.c_str());
                     else if (k == "random") gRandom = (v == "true" || v == "1");
-                    else if (k == "button") gButton = (v == "true" || v == "1");
-                    else if (k == "bx") gBx = std::atoi(v.c_str());
-                    else if (k == "by") gBy = std::atoi(v.c_str());
-                    else if (k == "bs") gBs = std::atoi(v.c_str());
-                    drawButton();
                     save();
                   })
                   .registerModule();
-              drawButton();
+              pl::modmenu::ButtonBuilder(BUTTON, "AutoClicker button")
+                  .modId(getSelf().getId())
+                  .moduleId(ID)
+                  .label("AC")
+                  .androidKeyCode(0)
+                  .behavior(pl::modmenu::ButtonBehavior::Toggle)
+                  .onEvent([](std::string_view, pl::modmenu::ButtonEvent event, float value) {
+                    LOG("button event=%d value=%.2f", static_cast<int>(event), value);
+                    gToggled = gEnabled && value > 0.5f;
+                  })
+                  .registerButton();
               if (!gRun.exchange(true)) gThread = std::thread(clicker);
               return true;
             }
 
             bool disable() {
-              gRun = false; gHeld = false; gPointer = -1;
+              gRun = false; gHeld = false; gToggled = false;
               if (gThread.joinable()) gThread.join();
+              pl::modmenu::unregisterButton(BUTTON);
               pl::modmenu::unregisterModule(ID);
               return true;
             }
@@ -273,7 +226,7 @@ jobs:
             "id": "autoclicker",
             "name": "AutoClicker",
             "author": "me",
-            "version": "0.2.0",
+            "version": "0.2.1",
             "entry": "libautoclicker.so",
             "minecraft_versions": [],
             "overwrite_files": [],
@@ -285,6 +238,9 @@ jobs:
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;28.2.13676358" > /dev/null || true
           NDK=$ANDROID_HOME/ndk/28.2.13676358
           cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-31 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-include stdlib.h"
+          echo "===== ModMenu.hpp ====="
+          cat "$(find build/_deps -path '*include/pl/ModMenu.hpp' | head -n1)"
+          echo "===== END ====="
           cmake --build build --target autoclicker -j4
           mkdir -p out/autoclicker
           if $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm -D build/libautoclicker.so | grep __hash_memory; then exit 1; fi
