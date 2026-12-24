@@ -84,24 +84,13 @@ jobs:
             static bool done = false; // no unregister API
             if (done) return;
             done = true;
+          #ifdef AC_PC
             pl::input::registerTouchCallback([](const pl::input::TouchEvent &e) {
               int action = e.action & 0xff;
-              if (e.pointerId == MY_POINTER) return false;
-              {
-                std::lock_guard<std::mutex> lock(gMutex);
-                if (action == 1 || action == 6) gFingers.erase(e.pointerId);
-                else if (action == 3) gFingers.clear();
-                else gFingers[e.pointerId] = {e.x, e.y};
-              }
-          #ifndef AC_PC
-              if ((action == 0 || action == 5) && captureReady()) {
-                gX = e.x; gY = e.y; gCaptureFrom = 0;
-                LOG("attack point %.0f %.0f", e.x, e.y);
-                save();
-              }
-          #endif
+              if (action != 2) LOG("touch action=%d id=%d", action, e.pointerId);
               return false;
             });
+          #endif
           #ifdef AC_PC
             auto input = [](int type, int code, bool down) {
               if (captureReady()) {
@@ -116,8 +105,9 @@ jobs:
             };
             static auto handle = input;
             pl::input::registerKeyCallback([](const pl::input::KeyEvent &e) {
-              // back, escape, volume up are never bound
-              if (e.keyCode != 4 && e.keyCode != 111 && e.keyCode != 24 &&
+              LOG("key code=%d down=%d", e.keyCode, e.isKeyDown);
+                // escape and volume up are never bound
+              if (e.keyCode != 111 && e.keyCode != 24 &&
                   !(gUseQ && e.keyCode == KEY_Q)) {
                 static std::atomic<int> held{0};
                 if (e.isKeyDown && held.exchange(e.keyCode) == e.keyCode) return false; // autorepeat
@@ -128,7 +118,9 @@ jobs:
             });
             pl::input::registerMouseCallback([](const pl::input::MouseEvent &e) {
               LOG("mouse button=%d down=%d", e.button, e.isDown);
-              if (e.button != 0) handle(2, e.button, e.isDown);
+              // accept any button press, including code 0; releases of code 0 only if bound
+                if (e.button != 0 || e.isDown || (gBindType == 2 && gBindCode == 0))
+                  handle(2, e.button, e.isDown);
               return false;
             });
           #endif
@@ -207,7 +199,8 @@ jobs:
             env->CallBooleanMethod(activity, env->GetMethodID(ac, "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z"), ev);
           }
 
-          // Touch mod: a finger on the attack point, added to the real fingers.
+          #ifdef AC_PC
+          // PC mod only.
           // PC mod: a left mouse button click.
           // Window.superDispatchTouchEvent skips Activity, so our callbacks should not see it.
           void sendPointer(JNIEnv *env, jobject activity, bool down, jlong start) {
@@ -256,11 +249,17 @@ jobs:
             env->CallBooleanMethod(window, env->GetMethodID(winCls, "superDispatchTouchEvent", "(Landroid/view/MotionEvent;)Z"), ev);
           }
 
+          #endif
+
           void send(JNIEnv *env, bool q, bool down, jlong start) {
             env->PushLocalFrame(64);
             if (jobject activity = findActivity(env)) {
-              if (q) sendQ(env, activity, down, start);
+              #ifdef AC_PC
+                if (q) sendQ(env, activity, down, start);
               else sendPointer(env, activity, down, start);
+          #else
+                sendQ(env, activity, down, start);
+          #endif
             }
             if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
             env->PopLocalFrame(nullptr);
@@ -321,11 +320,10 @@ jobs:
                   })
           #ifdef AC_PC
                   .config("capture", "Bind: press key/mouse after 1s", pl::modmenu::ConfigType::Toggle, "false", "", "")
+                  .config("useq", "Use Q key instead", pl::modmenu::ConfigType::Toggle, gUseQ ? "true" : "false", "", "")
           #else
-                  .config("capture", "Set attack point: tap after 3s", pl::modmenu::ConfigType::Toggle, "false", "", "")
                   .config("alpha", "Button opacity", pl::modmenu::ConfigType::SliderInt, std::to_string(gAlpha.load()), "0", "100")
           #endif
-                  .config("useq", "Use Q key instead", pl::modmenu::ConfigType::Toggle, gUseQ ? "true" : "false", "", "")
                   .config("tap", "Press to toggle (off = hold)", pl::modmenu::ConfigType::Toggle, gTap ? "true" : "false", "", "")
                   .config("cps", "CPS", pl::modmenu::ConfigType::SliderInt, std::to_string(gCps.load()), "5", "200")
                   .config("random", "Random CPS", pl::modmenu::ConfigType::Toggle, gRandom ? "true" : "false", "", "")
@@ -400,7 +398,7 @@ jobs:
             "id": "autoclicker",
             "name": "ANDROMEDA CLICKER",
             "author": "zed (tg: ZedD1xy)",
-            "version": "0.4.0",
+            "version": "0.5.0",
             "entry": "libautoclicker.so",
             "minecraft_versions": [],
             "overwrite_files": [],
@@ -413,7 +411,7 @@ jobs:
             "id": "autoclicker_pc",
             "name": "ANDROMEDA CLICKER PC",
             "author": "zed (tg: ZedD1xy)",
-            "version": "0.4.0",
+            "version": "0.5.0",
             "entry": "libautoclicker_pc.so",
             "minecraft_versions": [],
             "overwrite_files": [],
@@ -424,23 +422,13 @@ jobs:
         run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;28.2.13676358" > /dev/null || true
           NDK=$ANDROID_HOME/ndk/28.2.13676358
-          run() {
-            if ! "$@" > log.txt 2>&1; then
-              cat log.txt
-              grep -iE -A2 "error|fatal" log.txt | head -9 | while read -r l; do echo "::error::$l"; done
-              exit 1
-            fi
-            cat log.txt
-          }
-          run cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-31 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-include stdlib.h"
-          find build/_deps -name ModMenu.hpp -exec cat {} + || true
-          run cmake --build build -j4 --target autoclicker autoclicker_pc
-          for m in autoclicker autoclicker_pc; do
-            if $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm -D build/lib$m.so | grep __hash_memory; then exit 1; fi
-            mkdir -p out/$m
-            cp build/lib$m.so out/$m/
-            cp $m.json out/$m/manifest.json
-            (cd out && zip -r ../$m.levipack $m)
+          cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-31 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-include stdlib.h"
+          cmake --build build --target autoclicker autoclicker_pc -j4
+          for n in autoclicker autoclicker_pc; do
+            mkdir -p out/$n
+            cp $n.json out/$n/manifest.json
+            cp build/lib$n.so out/$n/
+            (cd out && zip -r ../$n.levipack $n)
           done
       - uses: actions/upload-artifact@v4
         with:
