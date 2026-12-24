@@ -1,0 +1,187 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write sources
+        run: |
+          cat > main.cpp <<'EOF_FILE'
+          #include <pl/Mod.hpp>
+          #include <pl/ModMenu.hpp>
+          #include <pl/Input.hpp>
+          #include <jni.h>
+          #include <dlfcn.h>
+          #include <algorithm>
+          #include <atomic>
+          #include <chrono>
+          #include <cstdlib>
+          #include <filesystem>
+          #include <fstream>
+          #include <random>
+          #include <string>
+          #include <thread>
+
+          namespace {
+          constexpr int VOLUME_DOWN = 25, KEY_Q = 45;
+          const char *ID = "autoclicker.main";
+          std::atomic<int> gCps{15}, gSpread{3};
+          std::atomic<bool> gRandom{true}, gEnabled{true}, gHeld{false}, gRun{false};
+          std::thread gThread;
+          std::filesystem::path gFile;
+
+          void save() {
+            std::ofstream(gFile) << gCps << ' ' << gSpread << ' ' << gRandom;
+          }
+          void load_settings() {
+            std::ifstream in(gFile);
+            int c, s; bool r;
+            if (in >> c >> s >> r) { gCps = c; gSpread = s; gRandom = r; }
+          }
+
+          JavaVM *findVm() {
+            void *lib = dlopen("libnativehelper.so", RTLD_NOW);
+            if (!lib) return nullptr;
+            using Fn = jint (*)(JavaVM **, jsize, jsize *);
+            auto fn = reinterpret_cast<Fn>(dlsym(lib, "JNI_GetCreatedJavaVMs"));
+            JavaVM *vm = nullptr; jsize n = 0;
+            if (!fn || fn(&vm, 1, &n) != JNI_OK || n < 1) return nullptr;
+            return vm;
+          }
+
+          void clicker() {
+            JavaVM *vm = findVm();
+            JNIEnv *env = nullptr;
+            if (!vm || vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+
+            jclass instCls = env->FindClass("android/app/Instrumentation");
+            jclass keyCls = env->FindClass("android/view/KeyEvent");
+            jclass clockCls = env->FindClass("android/os/SystemClock");
+            jobject inst = env->NewObject(instCls, env->GetMethodID(instCls, "<init>", "()V"));
+            jmethodID send = env->GetMethodID(instCls, "sendKeySync", "(Landroid/view/KeyEvent;)V");
+            jmethodID ctor = env->GetMethodID(keyCls, "<init>", "(JJIIIIIIII)V");
+            jmethodID now = env->GetStaticMethodID(clockCls, "uptimeMillis", "()J");
+
+            auto key = [&](int action, jlong down) {
+              jlong t = env->CallStaticLongMethod(clockCls, now);
+              jobject ev = env->NewObject(keyCls, ctor, down, t, (jint)action, (jint)KEY_Q,
+                                          (jint)0, (jint)0, (jint)-1, (jint)0, (jint)0, (jint)0x101);
+              env->CallVoidMethod(inst, send, ev);
+              if (env->ExceptionCheck()) env->ExceptionClear();
+              env->DeleteLocalRef(ev);
+            };
+
+            std::mt19937 rng{std::random_device{}()};
+            while (gRun) {
+              if (!gHeld || !gEnabled) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
+              }
+              int cps = gCps;
+              int spread = gRandom ? gSpread.load() : 0;
+              if (spread > 0) cps += std::uniform_int_distribution<int>(-spread, spread)(rng);
+              cps = std::clamp(cps, 5, 200);
+              auto period = std::chrono::microseconds(1000000 / cps);
+              auto start = std::chrono::steady_clock::now();
+              jlong down = env->CallStaticLongMethod(clockCls, now);
+              key(0, down);
+              std::this_thread::sleep_until(start + period / 2);
+              key(1, down);
+              std::this_thread::sleep_until(start + period);
+            }
+            vm->DetachCurrentThread();
+          }
+
+          class AutoClicker {
+            ll::mod::NativeMod &mSelf;
+            bool mInput = false;
+
+          public:
+            AutoClicker() : mSelf(*ll::mod::NativeMod::current()) {}
+            static AutoClicker &getInstance() { static AutoClicker i; return i; }
+            ll::mod::NativeMod &getSelf() const { return mSelf; }
+
+            bool load() {
+              std::filesystem::path dir(getSelf().getConfigDir());
+              std::filesystem::create_directories(dir);
+              gFile = dir / "settings.txt";
+              ::load_settings();
+              return true;
+            }
+
+            bool enable() {
+              if (!mInput) {
+                pl::input::registerKeyCallback([](const pl::input::KeyEvent &e) {
+                  if (e.keyCode != VOLUME_DOWN || !gEnabled) return false;
+                  gHeld = e.isKeyDown;
+                  return true;
+                });
+                mInput = true;
+              }
+              pl::modmenu::ModuleBuilder(ID, "AutoClicker")
+                  .modId(getSelf().getId())
+                  .description("Hold Volume Down to click Q")
+                  .defaultEnabled(true)
+                  .onToggle([](std::string_view, bool on) { gEnabled = on; if (!on) gHeld = false; })
+                  .config("cps", "CPS", pl::modmenu::ConfigType::SliderInt, std::to_string(gCps.load()), "5", "200")
+                  .config("random", "Random CPS", pl::modmenu::ConfigType::Toggle, gRandom ? "true" : "false", "", "")
+                  .config("spread", "Spread +/-", pl::modmenu::ConfigType::SliderInt, std::to_string(gSpread.load()), "0", "50")
+                  .onConfigChanged([](auto, auto key, auto value) {
+                    std::string k(key), v(value);
+                    if (k == "cps") gCps = std::atoi(v.c_str());
+                    else if (k == "spread") gSpread = std::atoi(v.c_str());
+                    else if (k == "random") gRandom = (v == "true" || v == "1");
+                    save();
+                  })
+                  .registerModule();
+              if (!gRun.exchange(true)) gThread = std::thread(clicker);
+              return true;
+            }
+
+            bool disable() {
+              gRun = false; gHeld = false;
+              if (gThread.joinable()) gThread.join();
+              pl::modmenu::unregisterModule(ID);
+              return true;
+            }
+            bool unload() { return true; }
+          };
+          } // namespace
+
+          PL_REGISTER_MOD(AutoClicker, AutoClicker::getInstance());
+          EOF_FILE
+          cat > CMakeLists.txt <<'EOF_FILE'
+          cmake_minimum_required(VERSION 3.22)
+          project(autoclicker CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          include(FetchContent)
+          FetchContent_Declare(preloader_android
+            GIT_REPOSITORY https://github.com/LiteLDev/preloader-android.git
+            GIT_TAG 0.2.2)
+          FetchContent_MakeAvailable(preloader_android)
+          add_library(autoclicker SHARED main.cpp)
+          target_link_libraries(autoclicker PRIVATE preloader)
+          EOF_FILE
+          cat > manifest.json <<'EOF_FILE'
+          {
+            "type": "preload-native",
+            "name": "AutoClicker",
+            "author": "me",
+            "version": "0.1.0",
+            "entry": "libautoclicker.so",
+            "minecraft_versions": [],
+            "overwrite_files": [],
+            "overwrite_folders": []
+          }
+          EOF_FILE
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-31 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target autoclicker -j4
+          mkdir -p out/autoclicker
+          cp manifest.json build/libautoclicker.so out/autoclicker/
+          cd out && zip -r ../autoclicker.levipack autoclicker
+      - uses: actions/upload-artifact@v4
+        with:
+          name: autoclicker
+          path: autoclicker.levipack
