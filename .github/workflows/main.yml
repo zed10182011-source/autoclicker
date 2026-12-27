@@ -13,7 +13,9 @@ jobs:
           import android.view.MotionEvent;
           import android.view.View;
           import android.view.ViewGroup;
+          import android.view.inspector.WindowInspector;
           import java.lang.reflect.Field;
+          import java.util.WeakHashMap;
 
           public final class Hook implements View.OnCapturedPointerListener {
               private final View.OnCapturedPointerListener prev;
@@ -34,18 +36,37 @@ jobs:
                   return prev != null && prev.onCapturedPointer(v, e);
               }
 
-              public static void resize(Activity a, String name, float s) {
-                  ViewGroup root = a.findViewById(android.R.id.content);
-                  if (root == null) return;
-                  for (int i = 0; i < root.getChildCount(); i++) {
-                      View v = root.getChildAt(i);
-                      CharSequence d = v.getContentDescription();
-                      if (d != null && name.contentEquals(d) && v.getScaleX() != s) {
-                          v.setScaleX(s);
-                          v.setScaleY(s);
-                      }
+                  // view -> {base width, base height, width we set, height we set}
+                  private static final WeakHashMap<View, int[]> sizes = new WeakHashMap<>();
+
+                  public static String resize(Activity a, String name, float s) {
+                      int found = 0;
+                      // button as a separate window (older launchers)
+                      for (View v : WindowInspector.getGlobalWindowViews()) found += apply(a, v, name, s);
+                      // button inside the game window (newer launchers)
+                      ViewGroup root = a.findViewById(android.R.id.content);
+                      if (root != null)
+                          for (int i = 0; i < root.getChildCount(); i++) found += apply(a, root.getChildAt(i), name, s);
+                      return "buttons found: " + found;
                   }
-              }
+
+                  private static int apply(Activity a, View v, String name, float s) {
+                      CharSequence d = v.getContentDescription();
+                      ViewGroup.LayoutParams p = v.getLayoutParams();
+                      if (d == null || !name.contentEquals(d) || p == null || p.width <= 0 || p.height <= 0) return 0;
+                      int[] z = sizes.get(v);
+                      // first time, or the launcher has set its own size again
+                      if (z == null || p.width != z[2] || p.height != z[3]) z = new int[]{p.width, p.height, p.width, p.height};
+                      int w = Math.round(z[0] * s), h = Math.round(z[1] * s);
+                      sizes.put(v, z);
+                      if (w != p.width || h != p.height) {
+                          p.width = z[2] = w;
+                          p.height = z[3] = h;
+                          if (v.getParent() instanceof ViewGroup) v.setLayoutParams(p);
+                          else a.getWindowManager().updateViewLayout(v, p);
+                      }
+                      return 1;
+                  }
 
               public static String install(Activity a) {
                   try {
@@ -414,13 +435,19 @@ jobs:
                 env->ReleaseStringUTFChars(r, c);
               }
           #else
-              env->CallStaticVoidMethod(cls,
-                  env->GetStaticMethodID(cls, "resize", "(Landroid/app/Activity;Ljava/lang/String;F)V"),
-                  activity, env->NewStringUTF(TITLE), static_cast<jfloat>(gSize.load() / 100.0f));
+              auto r = static_cast<jstring>(env->CallStaticObjectMethod(cls,
+                  env->GetStaticMethodID(cls, "resize", "(Landroid/app/Activity;Ljava/lang/String;F)Ljava/lang/String;"),
+                  activity, env->NewStringUTF(TITLE), static_cast<jfloat>(gSize.load() / 100.0f)));
+              if (!env->ExceptionCheck() && r) {
+                const char *c = env->GetStringUTFChars(r, nullptr);
+                if (last != c) { last = c; LOG("size: %s", c); }
+                env->ReleaseStringUTFChars(r, c);
+              }
           #endif
             }
             if (env->ExceptionCheck()) {
               LOG("hook: java exception");
+              env->ExceptionDescribe();
               env->ExceptionClear();
             }
           }
@@ -475,7 +502,7 @@ jobs:
                 }
                 if (nowMs() - lastStatus >= 2000) {
                   lastStatus = nowMs();
-                  LOG("status v080 ui=%d active=%d enabled=%d mouse=%d key=%d sent=%d", gUiReady.load(), gActive.load(),
+                  LOG("status v081 ui=%d active=%d enabled=%d mouse=%d key=%d sent=%d", gUiReady.load(), gActive.load(),
                       gEnabled.load(), gMouseMask.load(), gKey.load(), gSent.load());
                 }
                 if (!gUiReady || !gActive || !gEnabled || gCaptureFrom != 0) {
@@ -613,7 +640,7 @@ jobs:
             "type": "preload-native",
             "id": "autoclicker",
             "name": "andROMEDA CLICKER PE",
-            "version": "0.8.0",
+            "version": "0.8.1",
             "entry": "libautoclicker.so",
             "minecraft_versions": [],
             "overwrite_files": [],
@@ -625,7 +652,7 @@ jobs:
             "type": "preload-native",
             "id": "autoclicker_pc",
             "name": "andROMEDA CLICKER MK",
-            "version": "0.8.0",
+            "version": "0.8.1",
             "entry": "libautoclicker_pc.so",
             "minecraft_versions": [],
             "overwrite_files": [],
