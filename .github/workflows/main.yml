@@ -281,6 +281,7 @@ jobs:
           }
 
           int gPipe[2] = {-1, -1};
+          std::atomic<int> gSent{0};
           std::atomic<bool> gUiReady{false};
 
           // Runs on the UI thread: the only place where events are dispatched.
@@ -295,6 +296,7 @@ jobs:
               env->PushLocalFrame(8);
               if (down) start = uptime(env);
               send(env, q, down, start);
+              if (down) ++gSent;
               env->PopLocalFrame(nullptr);
             }
             return 1;
@@ -318,7 +320,13 @@ jobs:
 
           void clicker() {
             std::mt19937 rng{std::random_device{}()};
+            long long lastStatus = 0;
             while (gRun) {
+              if (nowMs() - lastStatus >= 2000) {
+                lastStatus = nowMs();
+                LOG("status v061 ui=%d toggled=%d enabled=%d bind=%d/%d sent=%d", gUiReady.load(), gToggled.load(),
+                    gEnabled.load(), gBindType.load(), gBindCode.load(), gSent.load());
+              }
               if (!gUiReady || !gToggled || !gEnabled || gCaptureFrom != 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
@@ -406,7 +414,7 @@ jobs:
                     else if (k == "alpha") {
                       gAlpha = std::clamp(std::atoi(v.c_str()), 0, 100);
                       gToggled = false;
-                      pl::modmenu::unregisterButton(BUTTON);
+                    pl::modmenu::unregisterButton(BUTTON);
                       addButton();
                     }
           #endif
@@ -456,7 +464,7 @@ jobs:
             "id": "autoclicker",
             "name": "ANDROMEDA CLICKER",
             "author": "zed (tg: ZedD1xy)",
-            "version": "0.6.0",
+            "version": "0.6.1",
             "entry": "libautoclicker.so",
             "minecraft_versions": [],
             "overwrite_files": [],
@@ -469,7 +477,7 @@ jobs:
             "id": "autoclicker_pc",
             "name": "ANDROMEDA CLICKER PC",
             "author": "zed (tg: ZedD1xy)",
-            "version": "0.6.0",
+            "version": "0.6.1",
             "entry": "libautoclicker_pc.so",
             "minecraft_versions": [],
             "overwrite_files": [],
