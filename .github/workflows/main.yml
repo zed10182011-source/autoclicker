@@ -6,6 +6,55 @@ jobs:
     steps:
       - name: Write sources
         run: |
+          cat > Hook.java <<'EOF_FILE'
+          package ac;
+
+          import android.app.Activity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import java.lang.reflect.Field;
+
+          public final class Hook implements View.OnCapturedPointerListener {
+              private final View.OnCapturedPointerListener prev;
+              private int last;
+
+              private Hook(View.OnCapturedPointerListener p) { prev = p; }
+
+              private static native void button(int code, boolean down);
+
+              @Override
+              public boolean onCapturedPointer(View v, MotionEvent e) {
+                  int now = e.getButtonState();
+                  int changed = now ^ last;
+                  last = now;
+                  if ((changed & 1) != 0) button(1, (now & 1) != 0);
+                  if ((changed & 2) != 0) button(2, (now & 2) != 0);
+                  if ((changed & 4) != 0) button(3, (now & 4) != 0);
+                  return prev != null && prev.onCapturedPointer(v, e);
+              }
+
+              public static String install(Activity a) {
+                  try {
+                      View v = a.getWindow().getDecorView().findFocus();
+                      if (v == null) return "no focused view";
+                      Field f = View.class.getDeclaredField("mListenerInfo");
+                      f.setAccessible(true);
+                      Object info = f.get(v);
+                      View.OnCapturedPointerListener old = null;
+                      if (info != null) {
+                          Field g = info.getClass().getDeclaredField("mOnCapturedPointerListener");
+                          g.setAccessible(true);
+                          old = (View.OnCapturedPointerListener) g.get(info);
+                      }
+                      if (old != null && old.getClass() == Hook.class) return "ok";
+                      v.setOnCapturedPointerListener(new Hook(old));
+                      return "installed on " + v.getClass().getName() + (old != null ? " (wrapped)" : "");
+                  } catch (Throwable t) {
+                      return "failed: " + t;
+                  }
+              }
+          }
+          EOF_FILE
           cat > main.cpp <<'EOF_FILE'
           #include <pl/Mod.hpp>
           #include <pl/ModMenu.hpp>
@@ -75,6 +124,8 @@ jobs:
 
           void attachUi();
 
+          void (*gHandle)(int, int, bool) = nullptr;
+
           void press(bool down) {
             attachUi();
             if (down) gToggled = gEnabled && (!gTap || !gToggled);
@@ -117,6 +168,7 @@ jobs:
               if (type == gBindType && code == gBindCode) press(down);
             };
             static auto handle = input;
+            gHandle = input;
             pl::input::registerKeyCallback([](const pl::input::KeyEvent &e) {
               attachUi();
               LOG("key code=%d down=%d", e.keyCode, e.isKeyDown);
@@ -285,6 +337,58 @@ jobs:
           std::atomic<bool> gUiReady{false};
 
           // Runs on the UI thread: the only place where events are dispatched.
+          #ifdef AC_PC
+          #include "hook_dex.h"
+          // In a world the game captures the pointer and mods get no mouse events.
+          void onCapturedButton(JNIEnv *, jclass, jint code, jboolean down) {
+            LOG("captured mouse %d down=%d", code, down);
+            if (gHandle) gHandle(2, code, down);
+          }
+
+          jclass loadHook(JNIEnv *env, jobject activity) {
+            jclass classCls = env->FindClass("java/lang/Class");
+            jobject parent = env->CallObjectMethod(env->GetObjectClass(activity),
+                env->GetMethodID(classCls, "getClassLoader", "()Ljava/lang/ClassLoader;"));
+            jobject buf = env->NewDirectByteBuffer(const_cast<unsigned char *>(kHookDex), sizeof(kHookDex));
+            jclass loaderCls = env->FindClass("dalvik/system/InMemoryDexClassLoader");
+            jobject loader = env->NewObject(loaderCls,
+                env->GetMethodID(loaderCls, "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"),
+                buf, parent);
+            if (env->ExceptionCheck() || !loader) return nullptr;
+            auto cls = static_cast<jclass>(env->CallObjectMethod(loader,
+                env->GetMethodID(loaderCls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"),
+                env->NewStringUTF("ac.Hook")));
+            if (env->ExceptionCheck() || !cls) return nullptr;
+            JNINativeMethod m[] = {{const_cast<char *>("button"), const_cast<char *>("(IZ)V"),
+                                    reinterpret_cast<void *>(onCapturedButton)}};
+            if (env->RegisterNatives(cls, m, 1) != JNI_OK) return nullptr;
+            return static_cast<jclass>(env->NewGlobalRef(cls));
+          }
+
+          void installHook(JNIEnv *env) {
+            static jclass cls = nullptr;
+            static std::string last;
+            jobject activity = findActivity(env);
+            if (!activity) return;
+            if (!cls) cls = loadHook(env, activity);
+            if (cls) {
+              auto r = static_cast<jstring>(env->CallStaticObjectMethod(cls,
+                  env->GetStaticMethodID(cls, "install", "(Landroid/app/Activity;)Ljava/lang/String;"),
+                  activity));
+              if (!env->ExceptionCheck() && r) {
+                const char *c = env->GetStringUTFChars(r, nullptr);
+                if (last != c) { last = c; LOG("hook: %s", c); }
+                env->ReleaseStringUTFChars(r, c);
+              }
+            }
+            if (env->ExceptionCheck()) {
+              LOG("hook: java exception");
+              env->ExceptionDescribe();
+              env->ExceptionClear();
+            }
+          }
+          #endif
+
           int onUiEvents(int fd, int, void *) {
             static JavaVM *vm = findVm();
             JNIEnv *env = nullptr;
@@ -292,6 +396,14 @@ jobs:
             static jlong start = 0;
             while (read(fd, &cmd, 1) == 1) {
               if (!vm || vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) continue;
+          #ifdef AC_PC
+              if (cmd & 4) {
+                env->PushLocalFrame(16);
+                installHook(env);
+                env->PopLocalFrame(nullptr);
+                continue;
+              }
+          #endif
               const bool down = cmd & 1, q = cmd & 2;
               env->PushLocalFrame(8);
               if (down) start = uptime(env);
@@ -323,8 +435,14 @@ jobs:
             long long lastStatus = 0;
             while (gRun) {
               if (nowMs() - lastStatus >= 2000) {
+          #ifdef AC_PC
+                if (gUiReady) {
+                  const char cmd = 4;
+                  if (write(gPipe[1], &cmd, 1) != 1) LOG("queue full");
+                }
+          #endif
                 lastStatus = nowMs();
-                LOG("status v061 ui=%d toggled=%d enabled=%d bind=%d/%d sent=%d", gUiReady.load(), gToggled.load(),
+                LOG("status v070 ui=%d toggled=%d enabled=%d bind=%d/%d sent=%d", gUiReady.load(), gToggled.load(),
                     gEnabled.load(), gBindType.load(), gBindCode.load(), gSent.load());
               }
               if (!gUiReady || !gToggled || !gEnabled || gCaptureFrom != 0) {
@@ -414,7 +532,7 @@ jobs:
                     else if (k == "alpha") {
                       gAlpha = std::clamp(std::atoi(v.c_str()), 0, 100);
                       gToggled = false;
-                    pl::modmenu::unregisterButton(BUTTON);
+                      pl::modmenu::unregisterButton(BUTTON);
                       addButton();
                     }
           #endif
@@ -464,7 +582,7 @@ jobs:
             "id": "autoclicker",
             "name": "ANDROMEDA CLICKER",
             "author": "zed (tg: ZedD1xy)",
-            "version": "0.6.1",
+            "version": "0.7.0",
             "entry": "libautoclicker.so",
             "minecraft_versions": [],
             "overwrite_files": [],
@@ -477,7 +595,7 @@ jobs:
             "id": "autoclicker_pc",
             "name": "ANDROMEDA CLICKER PC",
             "author": "zed (tg: ZedD1xy)",
-            "version": "0.6.1",
+            "version": "0.7.0",
             "entry": "libautoclicker_pc.so",
             "minecraft_versions": [],
             "overwrite_files": [],
@@ -488,6 +606,11 @@ jobs:
         run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;28.2.13676358" > /dev/null || true
           NDK=$ANDROID_HOME/ndk/28.2.13676358
+          JAR=$(ls -d $ANDROID_HOME/platforms/android-* | sort -V | tail -1)/android.jar
+          D8=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)/d8
+          javac --release 8 -cp $JAR -d classes Hook.java
+          $D8 --min-api 31 --lib $JAR --output . classes/ac/*.class
+          python3 -c "d=open('classes.dex','rb').read(); open('hook_dex.h','w').write('static const unsigned char kHookDex[] = {' + ','.join(map(str,d)) + '};')"
           cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-31 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-include stdlib.h"
           cmake --build build --target autoclicker autoclicker_pc -j4
           for n in autoclicker autoclicker_pc; do
@@ -500,3 +623,5 @@ jobs:
         with:
           name: autoclicker
           path: "*.levipack"
+
+          
