@@ -117,9 +117,11 @@ jobs:
           #ifdef AC_PC
           const char *ID = "autoclicker_pc.main";
           const char *TITLE = "andROMEDA CLICKER MK";
+          constexpr int MAX_CPS = 800;
           #else
           const char *ID = "autoclicker.main";
           const char *TITLE = "andROMEDA CLICKER PE";
+          constexpr int MAX_CPS = 200;
           const char *BUTTON = "autoclicker.button3";
           #endif
           constexpr int KEY_Q = 45;
@@ -382,6 +384,7 @@ jobs:
 
           int gPipe[2] = {-1, -1};
           std::atomic<int> gSent{0};
+          std::atomic<int> gPending{0};   // click commands not yet processed
           std::atomic<bool> gUiReady{false};
 
           // Runs on the UI thread: the only place where events are dispatched.
@@ -466,6 +469,7 @@ jobs:
                 continue;
               }
               const bool down = cmd & 1, q = cmd & 2;
+              --gPending;
               env->PushLocalFrame(8);
               if (down) start = uptime(env);
               send(env, q, down, start);
@@ -488,7 +492,8 @@ jobs:
 
           void post(bool q, bool down) {
             const char cmd = (down ? 1 : 0) | (q ? 2 : 0);
-            if (write(gPipe[1], &cmd, 1) != 1) LOG("queue full");
+            if (write(gPipe[1], &cmd, 1) == 1) ++gPending;
+            else LOG("queue full");
           }
 
           void clicker() {
@@ -502,7 +507,7 @@ jobs:
                 }
                 if (nowMs() - lastStatus >= 2000) {
                   lastStatus = nowMs();
-                  LOG("status v081 ui=%d active=%d enabled=%d mouse=%d key=%d sent=%d", gUiReady.load(), gActive.load(),
+                  LOG("status v082 ui=%d active=%d enabled=%d mouse=%d key=%d sent=%d", gUiReady.load(), gActive.load(),
                       gEnabled.load(), gMouseMask.load(), gKey.load(), gSent.load());
                 }
                 if (!gUiReady || !gActive || !gEnabled || gCaptureFrom != 0) {
@@ -512,9 +517,10 @@ jobs:
               int cps = gCps;
               int spread = gRandom ? gSpread.load() : 0;
               if (spread > 0) cps += std::uniform_int_distribution<int>(-spread, spread)(rng);
-              cps = std::clamp(cps, 5, 200);
+              cps = std::clamp(cps, 5, MAX_CPS);
               auto period = std::chrono::microseconds(1000000 / cps);
               auto begin = std::chrono::steady_clock::now();
+              if (gPending > 8) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); continue; }
               const bool q = gUseQ;
               post(q, true);
               std::this_thread::sleep_until(begin + period / 2);
@@ -563,7 +569,7 @@ jobs:
                   .config("alpha", "Button opacity", pl::modmenu::ConfigType::SliderInt, std::to_string(gAlpha.load()), "0", "100")
           #endif
                   .config("tap", "Press to toggle (off = hold)", pl::modmenu::ConfigType::Toggle, gTap ? "true" : "false", "", "")
-                  .config("cps", "CPS", pl::modmenu::ConfigType::SliderInt, std::to_string(gCps.load()), "5", "200")
+                  .config("cps", "CPS", pl::modmenu::ConfigType::SliderInt, std::to_string(gCps.load()), "5", std::to_string(MAX_CPS))
                   .config("random", "Random CPS", pl::modmenu::ConfigType::Toggle, gRandom ? "true" : "false", "", "")
                   .config("spread", "Spread +/-", pl::modmenu::ConfigType::SliderInt, std::to_string(gSpread.load()), "0", "50")
                   .onConfigChanged([](auto, auto key, auto value) {
@@ -640,7 +646,7 @@ jobs:
             "type": "preload-native",
             "id": "autoclicker",
             "name": "andROMEDA CLICKER PE",
-            "version": "0.8.1",
+            "version": "0.8.2",
             "entry": "libautoclicker.so",
             "minecraft_versions": [],
             "overwrite_files": [],
@@ -652,7 +658,7 @@ jobs:
             "type": "preload-native",
             "id": "autoclicker_pc",
             "name": "andROMEDA CLICKER MK",
-            "version": "0.8.1",
+            "version": "0.8.2",
             "entry": "libautoclicker_pc.so",
             "minecraft_versions": [],
             "overwrite_files": [],
@@ -681,3 +687,4 @@ jobs:
         with:
           name: andROMEDA-CLICKER
           path: "*.levipack"
+
