@@ -1,0 +1,765 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write sources
+        run: |
+          cat > Hook.java <<'EOF_FILE'
+          package ac;
+
+          import android.app.Activity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.inspector.WindowInspector;
+          import java.lang.reflect.Field;
+          import java.util.WeakHashMap;
+
+          public final class Hook implements View.OnCapturedPointerListener {
+              private final View.OnCapturedPointerListener prev;
+              private int last;
+
+              private Hook(View.OnCapturedPointerListener p) { prev = p; }
+
+              private static native void button(int code, boolean down);
+
+              @Override
+              public boolean onCapturedPointer(View v, MotionEvent e) {
+                  int now = e.getButtonState();
+                  int changed = now ^ last;
+                  last = now;
+                  if ((changed & 1) != 0) button(1, (now & 1) != 0);
+                  if ((changed & 2) != 0) button(2, (now & 2) != 0);
+                  if ((changed & 4) != 0) button(3, (now & 4) != 0);
+                  return prev != null && prev.onCapturedPointer(v, e);
+              }
+
+                  // view -> {base width, base height, width we set, height we set}
+                  private static final WeakHashMap<View, int[]> sizes = new WeakHashMap<>();
+
+                  public static String resize(Activity a, String name, float s) {
+                      int found = 0;
+                      // button as a separate window (older launchers)
+                      for (View v : WindowInspector.getGlobalWindowViews()) found += apply(a, v, name, s);
+                      // button inside the game window (newer launchers)
+                      ViewGroup root = a.findViewById(android.R.id.content);
+                      if (root != null)
+                          for (int i = 0; i < root.getChildCount(); i++) found += apply(a, root.getChildAt(i), name, s);
+                      return "buttons found: " + found;
+                  }
+
+                  private static int apply(Activity a, View v, String name, float s) {
+                      CharSequence d = v.getContentDescription();
+                      ViewGroup.LayoutParams p = v.getLayoutParams();
+                      if (d == null || !name.contentEquals(d) || p == null || p.width <= 0 || p.height <= 0) return 0;
+                      int[] z = sizes.get(v);
+                      // first time, or the launcher has set its own size again
+                      if (z == null || p.width != z[2] || p.height != z[3]) z = new int[]{p.width, p.height, p.width, p.height};
+                      int w = Math.round(z[0] * s), h = Math.round(z[1] * s);
+                      sizes.put(v, z);
+                      if (w != p.width || h != p.height) {
+                          p.width = z[2] = w;
+                          p.height = z[3] = h;
+                          if (v.getParent() instanceof ViewGroup) v.setLayoutParams(p);
+                          else a.getWindowManager().updateViewLayout(v, p);
+                      }
+                      return 1;
+                  }
+
+              public static String install(Activity a) {
+                  try {
+                      View v = a.getWindow().getDecorView().findFocus();
+                      if (v == null) return "no focused view";
+                      Field f = View.class.getDeclaredField("mListenerInfo");
+                      f.setAccessible(true);
+                      Object info = f.get(v);
+                      View.OnCapturedPointerListener old = null;
+                      if (info != null) {
+                          Field g = info.getClass().getDeclaredField("mOnCapturedPointerListener");
+                          g.setAccessible(true);
+                          old = (View.OnCapturedPointerListener) g.get(info);
+                      }
+                      if (old != null && old.getClass() == Hook.class) return "ok";
+                      v.setOnCapturedPointerListener(new Hook(old));
+                      return "installed on " + v.getClass().getName() + (old != null ? " (wrapped)" : "");
+                  } catch (Throwable t) {
+                      return "failed: " + t;
+                  }
+              }
+          }
+          EOF_FILE
+          cat > main.cpp <<'EOF_FILE'
+          #include <pl/Mod.hpp>
+          #include <pl/ModMenu.hpp>
+          #include <pl/Input.hpp>
+          #include <jni.h>
+          #include <dlfcn.h>
+          #include <android/log.h>
+          #include <android/looper.h>
+          #include <fcntl.h>
+          #include <unistd.h>
+          #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "autoclicker", __VA_ARGS__)
+          #include <algorithm>
+          #include <atomic>
+          #include <chrono>
+          #include <cstdlib>
+          #include <cmath>
+          #include <deque>
+          #include <filesystem>
+          #include <fstream>
+          #include <map>
+          #include <mutex>
+          #include <random>
+          #include <string>
+          #include <thread>
+          #include <vector>
+
+          namespace {
+          #ifdef AC_PC
+          const char *ID = "autoclicker_pc.main";
+          const char *TITLE = "andROMEDA CLICKER MK";
+          constexpr int MAX_CPS = 1000;
+          #else
+          const char *ID = "autoclicker.main";
+          const char *TITLE = "andROMEDA CLICKER PE";
+          constexpr int MAX_CPS = 1000;
+          const char *BUTTON = "autoclicker.button3";
+          #endif
+          constexpr int KEY_Q = 45;
+          constexpr int MY_POINTER = 9;
+
+          std::atomic<int> gManual{0};                   // real clicks of the player
+          std::atomic<int> gCps{15}, gSpread{3}, gAlpha{100};
+          std::atomic<bool> gRandom{true}, gTap{true}, gUseQ{false};
+          std::atomic<bool> gEnabled{true}, gRun{false};
+          std::atomic<int> gActive{0};                   // bit per active source
+          std::atomic<int> gSize{100};
+          std::atomic<bool> gShowCps{true};
+          std::atomic<int> gCpsSize{40};
+          std::atomic<float> gCpsX{-1}, gCpsY{-1};     // -1 = default place
+          std::atomic<float> gX{-1}, gY{-1};          // attack point / last finger
+          std::atomic<int> gMouseMask{0}, gKey{0};      // bound mouse buttons 1..3, bound key
+          std::atomic<long long> gCaptureFrom{0};      // 0 = not capturing
+          std::mutex gMutex;
+          std::map<int, std::pair<float, float>> gFingers;
+          std::thread gThread;
+          std::filesystem::path gFile;
+          std::string gModId;
+
+          long long nowMs() {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch()).count();
+          }
+
+          void save() {
+            std::ofstream(gFile) << gCps << ' ' << gSpread << ' ' << gRandom << ' ' << gTap << ' '
+                                 << gAlpha << ' ' << gUseQ << ' ' << gX << ' ' << gY << " 0 0 "
+                                 << gMouseMask << ' ' << gKey << ' ' << gSize << ' ' << gShowCps << ' '
+                                 << gCpsSize << ' ' << gCpsX << ' ' << gCpsY;
+          }
+
+          void loadSettings() {
+            std::ifstream in(gFile);
+            int c, s, a, bt, bc; bool r, t, q; float x, y;
+            if (in >> c >> s >> r >> t >> a >> q >> x >> y >> bt >> bc) {
+              gCps = c; gSpread = s; gRandom = r; gTap = t; gAlpha = a; gUseQ = q;
+              gX = x; gY = y;
+              int m, k, z;
+              if (in >> m >> k >> z) {
+                gMouseMask = m; gKey = k; gSize = z;
+                bool show;
+                if (in >> show) gShowCps = show;
+                int size; float px, py;
+                if (in >> size >> px >> py) { gCpsSize = size; gCpsX = px; gCpsY = py; }
+              }
+              else if (bt == 2 && bc >= 1 && bc <= 3) gMouseMask = 1 << bc;
+              else if (bt == 1) gKey = bc;
+            }
+          }
+
+          void attachUi();
+
+          void (*gHandle)(int, int, bool) = nullptr;
+
+          // source: 0 = key / screen button, 1..3 = mouse buttons
+          void press(int source, bool down) {
+            attachUi();
+            const int bit = 1 << source;
+            if (down) {
+              if (!gEnabled) return;
+              if (gTap) gActive.fetch_xor(bit);
+              else gActive.fetch_or(bit);
+            } else if (!gTap) gActive.fetch_and(~bit);
+          }
+
+          bool captureReady() {
+            long long from = gCaptureFrom;
+            return from != 0 && nowMs() >= from;
+          }
+
+          void registerInput() {
+            static bool done = false; // no unregister API
+            if (done) return;
+            done = true;
+          #ifndef AC_PC
+            pl::input::registerTouchCallback([](const pl::input::TouchEvent &e) {
+              attachUi();
+              struct Down { long long time; float x, y; };
+              static std::map<int, Down> downs; // guarded by gMutex
+              const int action = e.action & 0xff;
+              std::lock_guard<std::mutex> lock(gMutex);
+              if (action == 0 || action == 5) downs[e.pointerId] = {nowMs(), e.x, e.y};
+              else if (action == 1 || action == 6) {
+                auto it = downs.find(e.pointerId);
+                if (it != downs.end()) {
+                  if (nowMs() - it->second.time < 250 && std::hypot(e.x - it->second.x, e.y - it->second.y) < 30.0f)
+                    ++gManual;
+                  downs.erase(it);
+                }
+              } else if (action == 3) downs.clear();
+              return false;
+            });
+          #endif
+          #ifdef AC_PC
+            pl::input::registerTouchCallback([](const pl::input::TouchEvent &e) {
+              attachUi();
+              int action = e.action & 0xff;
+              if (action != 2) LOG("touch action=%d id=%d", action, e.pointerId);
+              return false;
+            });
+          #endif
+          #ifdef AC_PC
+              auto input = [](int type, int code, bool down) {
+              if (type == 2 && down && (code == 1 || code == 2)) ++gManual;
+                if (captureReady()) {
+                  if (type == 1 && down) {
+                    gKey = code; gCaptureFrom = 0;
+                    LOG("bound key %d", code);
+                    save();
+                  }
+                  return;
+                }
+                if (type == 1 && code == gKey) press(0, down);
+                else if (type == 2 && code >= 1 && code <= 3 && (gMouseMask & (1 << code))) press(code, down);
+              };
+            static auto handle = input;
+            gHandle = input;
+            pl::input::registerKeyCallback([](const pl::input::KeyEvent &e) {
+              attachUi();
+              LOG("key code=%d down=%d", e.keyCode, e.isKeyDown);
+                // escape and volume up are never bound
+              if (e.keyCode != 111 && e.keyCode != 24 &&
+                  !(gUseQ && e.keyCode == KEY_Q)) {
+                static std::atomic<bool> held{false};
+                if (e.keyCode == gKey && !captureReady()) {
+                  const bool was = held.exchange(e.isKeyDown);
+                  if (e.isKeyDown && was) return false; // autorepeat
+                }
+                handle(1, e.keyCode, e.isKeyDown);
+              }
+              return false;
+            });
+            pl::input::registerMouseCallback([](const pl::input::MouseEvent &e) {
+              attachUi();
+              LOG("mouse button=%d down=%d", e.button, e.isDown);
+                handle(2, e.button, e.isDown);
+              return false;
+            });
+          #endif
+          }
+
+          #ifndef AC_PC
+          void addButton() {
+            // Transparent background: only the SVG circle is visible, with its own opacity.
+            const std::string op = std::to_string(gAlpha.load() / 100.0f);
+            pl::modmenu::ButtonBuilder(BUTTON, TITLE)
+                .modId(gModId)
+                .moduleId(ID)
+                .label("")
+                .androidKeyCode(0)
+                .behavior(pl::modmenu::ButtonBehavior::Hold)
+                .sizeScale(1.0f, 1.0f)
+                .styleColors(0x00FFFFFF, 0x00FFFFFF, 0x00FFFFFF)
+                .textColor(0x00FFFFFF)
+                .activeTextColor(0x00FFFFFF)
+                .svgIcon(std::string("<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'>") +
+                         "<g opacity='" + op + "'>"
+                         "<circle cx='32' cy='32' r='28' fill='#303030' stroke='#ffffff' stroke-width='6'/>"
+                         "<circle cx='32' cy='32' r='10' fill='#ffffff'/></g></svg>")
+                .onEvent([](std::string_view, pl::modmenu::ButtonEvent event, float) {
+                  if (event == pl::modmenu::ButtonEvent::Down) press(0, true);
+                  else if (event == pl::modmenu::ButtonEvent::Up) press(0, false);
+                })
+                .registerButton();
+          }
+          #endif
+
+          JavaVM *findVm() {
+            void *lib = dlopen("libnativehelper.so", RTLD_NOW);
+            if (!lib) return nullptr;
+            using Fn = jint (*)(JavaVM **, jsize, jsize *);
+            auto fn = reinterpret_cast<Fn>(dlsym(lib, "JNI_GetCreatedJavaVMs"));
+            JavaVM *vm = nullptr; jsize n = 0;
+            if (!fn || fn(&vm, 1, &n) != JNI_OK || n < 1) return nullptr;
+            return vm;
+          }
+
+          jobject findActivity(JNIEnv *env) {
+            jclass at = env->FindClass("android/app/ActivityThread");
+            jmethodID cur = env->GetStaticMethodID(at, "currentActivityThread", "()Landroid/app/ActivityThread;");
+            jobject thread = cur ? env->CallStaticObjectMethod(at, cur) : nullptr;
+            jfieldID mapId = env->GetFieldID(at, "mActivities", "Landroid/util/ArrayMap;");
+            if (env->ExceptionCheck() || !thread || !mapId) { env->ExceptionClear(); return nullptr; }
+            jobject map = env->GetObjectField(thread, mapId);
+            jclass mapCls = env->FindClass("android/util/ArrayMap");
+            jmethodID size = env->GetMethodID(mapCls, "size", "()I");
+            jmethodID valueAt = env->GetMethodID(mapCls, "valueAt", "(I)Ljava/lang/Object;");
+            int n = env->CallIntMethod(map, size);
+            for (int i = 0; i < n; ++i) {
+              jobject rec = env->CallObjectMethod(map, valueAt, i);
+              jclass rc = env->GetObjectClass(rec);
+              jfieldID paused = env->GetFieldID(rc, "paused", "Z");
+              jfieldID act = env->GetFieldID(rc, "activity", "Landroid/app/Activity;");
+              if (env->ExceptionCheck()) { env->ExceptionClear(); return nullptr; }
+              if (!env->GetBooleanField(rec, paused)) return env->GetObjectField(rec, act);
+            }
+            return nullptr;
+          }
+
+          jlong uptime(JNIEnv *env) {
+            jclass c = env->FindClass("android/os/SystemClock");
+            jlong t = env->CallStaticLongMethod(c, env->GetStaticMethodID(c, "uptimeMillis", "()J"));
+            env->DeleteLocalRef(c);
+            return t;
+          }
+
+          void sendQ(JNIEnv *env, jobject activity, bool down, jlong start) {
+            jclass keyCls = env->FindClass("android/view/KeyEvent");
+            jmethodID ctor = env->GetMethodID(keyCls, "<init>", "(JJIIIIIIII)V");
+            jobject ev = env->NewObject(keyCls, ctor, start, uptime(env), (jint)(down ? 0 : 1), (jint)KEY_Q,
+                                        (jint)0, (jint)0, (jint)-1, (jint)0, (jint)0, (jint)0x101);
+            jclass ac = env->GetObjectClass(activity);
+            env->CallBooleanMethod(activity, env->GetMethodID(ac, "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z"), ev);
+          }
+
+          #ifdef AC_PC
+          // PC mod only.
+          // PC mod: a left mouse button click.
+          // Window.superDispatchTouchEvent skips Activity, so our callbacks should not see it.
+          void sendPointer(JNIEnv *env, jobject activity, bool down, jlong start) {
+          #ifdef AC_PC
+            std::map<int, std::pair<float, float>> fingers;
+            float x = gX < 0 ? 500.0f : gX.load(), y = gY < 0 ? 500.0f : gY.load();
+            const int source = 0x2002, tool = 3, buttons = down ? 1 : 0;
+          #else
+            std::map<int, std::pair<float, float>> fingers;
+            { std::lock_guard<std::mutex> lock(gMutex); fingers = gFingers; }
+            float x = gX, y = gY;
+            if (x < 0) return; // point not set yet
+            const int source = 0x1002, tool = 1, buttons = 0;
+          #endif
+            fingers[MY_POINTER] = {x, y};
+            const int n = static_cast<int>(fingers.size());
+            jclass propCls = env->FindClass("android/view/MotionEvent$PointerProperties");
+            jclass coordCls = env->FindClass("android/view/MotionEvent$PointerCoords");
+            jobjectArray props = env->NewObjectArray(n, propCls, nullptr);
+            jobjectArray coords = env->NewObjectArray(n, coordCls, nullptr);
+            int i = 0, mine = 0;
+            for (auto &[id, pos] : fingers) {
+              jobject p = env->NewObject(propCls, env->GetMethodID(propCls, "<init>", "()V"));
+              env->SetIntField(p, env->GetFieldID(propCls, "id", "I"), id);
+              env->SetIntField(p, env->GetFieldID(propCls, "toolType", "I"), tool);
+              jobject c = env->NewObject(coordCls, env->GetMethodID(coordCls, "<init>", "()V"));
+              env->SetFloatField(c, env->GetFieldID(coordCls, "x", "F"), pos.first);
+              env->SetFloatField(c, env->GetFieldID(coordCls, "y", "F"), pos.second);
+              env->SetFloatField(c, env->GetFieldID(coordCls, "pressure", "F"), 1.0f);
+              env->SetFloatField(c, env->GetFieldID(coordCls, "size", "F"), 1.0f);
+              env->SetObjectArrayElement(props, i, p);
+              env->SetObjectArrayElement(coords, i, c);
+              if (id == MY_POINTER) mine = i;
+              ++i;
+            }
+            int action = n == 1 ? (down ? 0 : 1) : ((down ? 5 : 6) | (mine << 8));
+            jclass motionCls = env->FindClass("android/view/MotionEvent");
+            jmethodID obtain = env->GetStaticMethodID(motionCls, "obtain",
+                "(JJII[Landroid/view/MotionEvent$PointerProperties;[Landroid/view/MotionEvent$PointerCoords;IIFFIIII)Landroid/view/MotionEvent;");
+            jobject ev = env->CallStaticObjectMethod(motionCls, obtain, start, uptime(env), (jint)action, (jint)n,
+                props, coords, (jint)0, (jint)buttons, 1.0f, 1.0f, (jint)0, (jint)0, (jint)source, (jint)0);
+            if (!ev) return;
+            jclass ac = env->GetObjectClass(activity);
+            jobject window = env->CallObjectMethod(activity, env->GetMethodID(ac, "getWindow", "()Landroid/view/Window;"));
+            jclass winCls = env->FindClass("android/view/Window");
+            env->CallBooleanMethod(window, env->GetMethodID(winCls, "superDispatchTouchEvent", "(Landroid/view/MotionEvent;)Z"), ev);
+          }
+
+          #endif
+
+          void send(JNIEnv *env, bool q, bool down, jlong start) {
+            env->PushLocalFrame(64);
+            if (jobject activity = findActivity(env)) {
+              #ifdef AC_PC
+                if (q) sendQ(env, activity, down, start);
+              else sendPointer(env, activity, down, start);
+          #else
+                sendQ(env, activity, down, start);
+          #endif
+            }
+            if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+            env->PopLocalFrame(nullptr);
+          }
+
+          int gPipe[2] = {-1, -1};
+          std::atomic<int> gSent{0};
+          std::atomic<int> gPending{0};   // click commands not yet processed
+          std::atomic<bool> gUiReady{false};
+
+          // Runs on the UI thread: the only place where events are dispatched.
+          #include "hook_dex.h"
+          #ifdef AC_PC
+          // In a world the game captures the pointer and mods get no mouse events.
+          void onCapturedButton(JNIEnv *, jclass, jint code, jboolean down) {
+            LOG("captured mouse %d down=%d", code, down);
+            if (gHandle) gHandle(2, code, down);
+          }
+
+          #endif
+
+          jclass loadHook(JNIEnv *env, jobject activity) {
+            jclass classCls = env->FindClass("java/lang/Class");
+            jobject parent = env->CallObjectMethod(env->GetObjectClass(activity),
+                env->GetMethodID(classCls, "getClassLoader", "()Ljava/lang/ClassLoader;"));
+            jobject buf = env->NewDirectByteBuffer(const_cast<unsigned char *>(kHookDex), sizeof(kHookDex));
+            jclass loaderCls = env->FindClass("dalvik/system/InMemoryDexClassLoader");
+            jobject loader = env->NewObject(loaderCls,
+                env->GetMethodID(loaderCls, "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"),
+                buf, parent);
+            if (env->ExceptionCheck() || !loader) return nullptr;
+            auto cls = static_cast<jclass>(env->CallObjectMethod(loader,
+                env->GetMethodID(loaderCls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"),
+                env->NewStringUTF("ac.Hook")));
+            if (env->ExceptionCheck() || !cls) return nullptr;
+          #ifdef AC_PC
+            JNINativeMethod m[] = {{const_cast<char *>("button"), const_cast<char *>("(IZ)V"),
+                                    reinterpret_cast<void *>(onCapturedButton)}};
+            if (env->RegisterNatives(cls, m, 1) != JNI_OK) return nullptr;
+          #endif
+            return static_cast<jclass>(env->NewGlobalRef(cls));
+          }
+
+          // Own CPS counter: clicks the mod sent per second. Move it in the launcher's HUD editor.
+          int gShownCps = 0;
+
+          void drawCps() {
+            std::vector<pl::modmenu::DrawCommand> cmds;
+            std::vector<pl::modmenu::HudEditorElement> elements;
+            if (gShowCps && gEnabled) {
+              const float size = static_cast<float>(gCpsSize.load());
+              const float width = size * 5.5f, height = size * 1.2f;
+              // -20000 = screen centre
+              const float x = gCpsX < 0 ? -20000.0f - width / 2 : gCpsX.load();
+              const float y = gCpsY < 0 ? 24.0f : gCpsY.load();
+              pl::modmenu::DrawCommand c{};
+              c.type = pl::modmenu::DrawCommandType::Text;
+              c.x = x; c.y = y + size * 0.9f; // text baseline
+              c.size = size;
+              c.color = 0xFFFFFFFF;
+              c.text = "CPS: " + std::to_string(gShownCps);
+              cmds.push_back(c);
+              pl::modmenu::HudEditorElement e{};
+              e.elementId = "cps";
+              e.displayName = "CPS";
+              e.x = x; e.y = y;
+              e.width = width; e.height = height;
+              elements.push_back(e);
+            }
+            pl::modmenu::submitDrawCommands(ID, cmds);
+            pl::modmenu::submitHudEditorElements(ID, elements);
+          }
+
+          void showCps() {
+            static std::deque<std::pair<long long, int>> hist; // time, total clicks
+            const long long now = nowMs();
+            const int total = gSent + gManual;
+            hist.emplace_back(now, total);
+            while (hist.size() > 2 && now - hist[1].first >= 1000) hist.pop_front();
+            const long long passed = now - hist.front().first;
+            if (passed >= 400) gShownCps = static_cast<int>((total - hist.front().second) * 1000LL / passed);
+            drawCps();
+          }
+
+          // UI thread: mouse hook (MK) or floating button size (PE).
+          void uiTick(JNIEnv *env) {
+            showCps();
+            static jclass cls = nullptr;
+            static std::string last;
+            jobject activity = findActivity(env);
+            if (!activity) return;
+            if (!cls) cls = loadHook(env, activity);
+            if (cls) {
+          #ifdef AC_PC
+              auto r = static_cast<jstring>(env->CallStaticObjectMethod(cls,
+                  env->GetStaticMethodID(cls, "install", "(Landroid/app/Activity;)Ljava/lang/String;"),
+                  activity));
+              if (!env->ExceptionCheck() && r) {
+                const char *c = env->GetStringUTFChars(r, nullptr);
+                if (last != c) { last = c; LOG("hook: %s", c); }
+                env->ReleaseStringUTFChars(r, c);
+              }
+          #else
+              auto r = static_cast<jstring>(env->CallStaticObjectMethod(cls,
+                  env->GetStaticMethodID(cls, "resize", "(Landroid/app/Activity;Ljava/lang/String;F)Ljava/lang/String;"),
+                  activity, env->NewStringUTF(TITLE), static_cast<jfloat>(gSize.load() / 100.0f)));
+              if (!env->ExceptionCheck() && r) {
+                const char *c = env->GetStringUTFChars(r, nullptr);
+                if (last != c) { last = c; LOG("size: %s", c); }
+                env->ReleaseStringUTFChars(r, c);
+              }
+          #endif
+            }
+            if (env->ExceptionCheck()) {
+              LOG("hook: java exception");
+              env->ExceptionDescribe();
+              env->ExceptionClear();
+            }
+          }
+
+          int onUiEvents(int fd, int, void *) {
+            static JavaVM *vm = findVm();
+            JNIEnv *env = nullptr;
+            char cmd;
+            static jlong start = 0;
+            while (read(fd, &cmd, 1) == 1) {
+              if (!vm || vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) continue;
+              if (cmd & 4) {
+                env->PushLocalFrame(16);
+                uiTick(env);
+                env->PopLocalFrame(nullptr);
+                continue;
+              }
+              const bool down = cmd & 1, q = cmd & 2;
+              --gPending;
+              env->PushLocalFrame(8);
+              if (down) start = uptime(env);
+              send(env, q, down, start);
+              if (down) ++gSent;
+              env->PopLocalFrame(nullptr);
+            }
+            return 1;
+          }
+
+          // Call from input/menu callbacks; does nothing off the UI thread.
+          void attachUi() {
+            if (gUiReady || gettid() != getpid() || gPipe[0] < 0) return;
+            ALooper *looper = ALooper_forThread();
+            if (looper && ALooper_addFd(looper, gPipe[0], ALOOPER_POLL_CALLBACK,
+                                        ALOOPER_EVENT_INPUT, onUiEvents, nullptr) == 1) {
+              gUiReady = true;
+              LOG("UI thread attached");
+            }
+          }
+
+          void post(bool q, bool down) {
+            const char cmd = (down ? 1 : 0) | (q ? 2 : 0);
+            if (write(gPipe[1], &cmd, 1) == 1) ++gPending;
+            else LOG("queue full");
+          }
+
+          void clicker() {
+            std::mt19937 rng{std::random_device{}()};
+              long long lastStatus = 0, lastTick = 0;
+              while (gRun) {
+                if (gUiReady && nowMs() - lastTick >= 500) {
+                  const char cmd = 4;
+                  if (write(gPipe[1], &cmd, 1) != 1) LOG("queue full");
+                  lastTick = nowMs();
+                }
+                if (nowMs() - lastStatus >= 2000) {
+                  lastStatus = nowMs();
+                  LOG("status v087 ui=%d active=%d enabled=%d mouse=%d key=%d sent=%d", gUiReady.load(), gActive.load(),
+                      gEnabled.load(), gMouseMask.load(), gKey.load(), gSent.load());
+                }
+                if (!gUiReady || !gActive || !gEnabled || gCaptureFrom != 0) {
+                  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                  continue;
+                }
+              int cps = gCps;
+              int spread = gRandom ? gSpread.load() : 0;
+              if (spread > 0) cps += std::uniform_int_distribution<int>(-spread, spread)(rng);
+              cps = std::clamp(cps, 5, MAX_CPS);
+              auto period = std::chrono::microseconds(1000000 / cps);
+              auto begin = std::chrono::steady_clock::now();
+              if (gPending > 8) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); continue; }
+              const bool q = gUseQ;
+              post(q, true);
+              std::this_thread::sleep_until(begin + period / 2);
+              post(q, false);
+              std::this_thread::sleep_until(begin + period);
+            }
+          }
+
+          class AutoClicker {
+            ll::mod::NativeMod &mSelf;
+
+          public:
+            AutoClicker() : mSelf(*ll::mod::NativeMod::current()) {}
+            static AutoClicker &getInstance() { static AutoClicker i; return i; }
+            ll::mod::NativeMod &getSelf() const { return mSelf; }
+
+            bool load() {
+              std::filesystem::path dir(getSelf().getConfigDir());
+              std::filesystem::create_directories(dir);
+              gFile = dir / "settings.txt";
+              loadSettings();
+              return true;
+            }
+
+            bool enable() {
+              gModId = getSelf().getId();
+              if (gPipe[0] < 0 && pipe2(gPipe, O_NONBLOCK | O_CLOEXEC) != 0) return false;
+              registerInput();
+              attachUi();
+              pl::modmenu::ModuleBuilder(ID, TITLE)
+                  .modId(getSelf().getId())
+                  .description("Auto clicker")
+                  .defaultEnabled(true)
+                  .onToggle([](std::string_view, bool on) {
+                    gEnabled = on;
+                    if (!on) { gActive = 0; gCaptureFrom = 0; }
+                  })
+          #ifdef AC_PC
+                  .config("capture", "Keyboard key (on = bind, off = unbind)", pl::modmenu::ConfigType::Toggle, gKey ? "true" : "false", "", "")
+                  .config("m1", "Bind: left mouse", pl::modmenu::ConfigType::Toggle, (gMouseMask & 2) ? "true" : "false", "", "")
+                  .config("m2", "Bind: right mouse", pl::modmenu::ConfigType::Toggle, (gMouseMask & 4) ? "true" : "false", "", "")
+                  .config("m3", "Bind: wheel click", pl::modmenu::ConfigType::Toggle, (gMouseMask & 8) ? "true" : "false", "", "")
+                  .config("useq", "Use Q key instead", pl::modmenu::ConfigType::Toggle, gUseQ ? "true" : "false", "", "")
+          #else
+                  .config("size", "Button size %", pl::modmenu::ConfigType::SliderInt, std::to_string(gSize.load()), "100", "500")
+                  .config("alpha", "Button opacity", pl::modmenu::ConfigType::SliderInt, std::to_string(gAlpha.load()), "0", "100")
+          #endif
+                  .config("showcps", "Show CPS", pl::modmenu::ConfigType::Toggle, gShowCps ? "true" : "false", "", "")
+                  .config("cpssize", "CPS counter size", pl::modmenu::ConfigType::SliderInt, std::to_string(gCpsSize.load()), "20", "150")
+                  .config("tap", "Press to toggle (off = hold)", pl::modmenu::ConfigType::Toggle, gTap ? "true" : "false", "", "")
+                  .config("cps", "CPS", pl::modmenu::ConfigType::SliderInt, std::to_string(gCps.load()), "5", std::to_string(MAX_CPS))
+                  .config("random", "Random CPS", pl::modmenu::ConfigType::Toggle, gRandom ? "true" : "false", "", "")
+                  .config("spread", "Spread +/-", pl::modmenu::ConfigType::SliderInt, std::to_string(gSpread.load()), "0", "50")
+                  .onConfigChanged([](auto, auto key, auto value) {
+                    attachUi();
+                    std::string k(key), v(value);
+                    const bool on = (v == "true" || v == "1");
+                    if (k == "m1" || k == "m2" || k == "m3") {
+                      const int code = k[1] - '0';
+                      if (on) gMouseMask.fetch_or(1 << code);
+                      else gMouseMask.fetch_and(~(1 << code));
+                      gActive = 0;
+                    }
+                    else if (k == "capture") {
+                      gCaptureFrom = on ? nowMs() + 1000 : 0;
+                      if (!on) gKey = 0;
+                      gActive = 0;
+                    }
+                    else if (k == "showcps") { gShowCps = on; drawCps(); }
+                    else if (k == "cpssize") { gCpsSize = std::clamp(std::atoi(v.c_str()), 20, 150); drawCps(); }
+                    else if (k == "hudPosX") { gCpsX = std::strtof(v.c_str(), nullptr); drawCps(); }
+                    else if (k == "hudPosY") { gCpsY = std::strtof(v.c_str(), nullptr); drawCps(); }
+                    else if (k == "tap") { gTap = on; gActive = 0; }
+                    else if (k == "useq") { gUseQ = on; gActive = 0; }
+                    else if (k == "random") gRandom = on;
+                    else if (k == "cps") gCps = std::atoi(v.c_str());
+                    else if (k == "spread") gSpread = std::atoi(v.c_str());
+          #ifndef AC_PC
+                    else if (k == "size") gSize = std::clamp(std::atoi(v.c_str()), 100, 500);
+                    else if (k == "alpha") {
+                      gAlpha = std::clamp(std::atoi(v.c_str()), 0, 100);
+                      gActive = 0;
+                      pl::modmenu::unregisterButton(BUTTON);
+                      addButton();
+                    }
+          #endif
+                    save();
+                  })
+                  .registerModule();
+          #ifndef AC_PC
+              addButton();
+          #endif
+              if (!gRun.exchange(true)) gThread = std::thread(clicker);
+              return true;
+            }
+
+            bool disable() {
+              gRun = false; gActive = 0;
+              if (gThread.joinable()) gThread.join();
+          #ifndef AC_PC
+              pl::modmenu::unregisterButton(BUTTON);
+          #endif
+              pl::modmenu::unregisterModule(ID);
+              return true;
+            }
+            bool unload() { return true; }
+          };
+          } // namespace
+
+          PL_REGISTER_MOD(AutoClicker, AutoClicker::getInstance());
+          EOF_FILE
+          cat > CMakeLists.txt <<'EOF_FILE'
+          cmake_minimum_required(VERSION 3.22)
+          project(autoclicker CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          include(FetchContent)
+          FetchContent_Declare(preloader_android
+            GIT_REPOSITORY https://github.com/LiteLDev/preloader-android.git
+            GIT_TAG main)
+          FetchContent_MakeAvailable(preloader_android)
+          add_library(autoclicker SHARED main.cpp)
+          target_link_libraries(autoclicker PRIVATE preloader log android)
+          add_library(autoclicker_pc SHARED main.cpp)
+          target_compile_definitions(autoclicker_pc PRIVATE AC_PC)
+          target_link_libraries(autoclicker_pc PRIVATE preloader log android)
+          EOF_FILE
+          cat > autoclicker.json <<'EOF_FILE'
+          {
+            "type": "preload-native",
+            "id": "autoclicker",
+            "name": "andROMEDA CLICKER PE",
+            "version": "0.8.7",
+            "entry": "libautoclicker.so",
+            "minecraft_versions": [],
+            "overwrite_files": [],
+            "overwrite_folders": []
+          }
+          EOF_FILE
+          cat > autoclicker_pc.json <<'EOF_FILE'
+          {
+            "type": "preload-native",
+            "id": "autoclicker_pc",
+            "name": "andROMEDA CLICKER MK",
+            "version": "0.8.7",
+            "entry": "libautoclicker_pc.so",
+            "minecraft_versions": [],
+            "overwrite_files": [],
+            "overwrite_folders": []
+          }
+          EOF_FILE
+      - name: Build
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;28.2.13676358" > /dev/null || true
+          NDK=$ANDROID_HOME/ndk/28.2.13676358
+          JAR=$(ls -d $ANDROID_HOME/platforms/android-* | sort -V | tail -1)/android.jar
+          D8=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)/d8
+          javac --release 8 -cp $JAR -d classes Hook.java
+          $D8 --min-api 31 --lib $JAR --output . classes/ac/*.class
+          python3 -c "d=open('classes.dex','rb').read(); open('hook_dex.h','w').write('static const unsigned char kHookDex[] = {' + ','.join(map(str,d)) + '};')"
+          cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-31 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-include stdlib.h"
+          cmake --build build --target autoclicker autoclicker_pc -j4
+          for n in autoclicker autoclicker_pc; do
+            mkdir -p out/$n
+            cp $n.json out/$n/manifest.json
+            cp build/lib$n.so out/$n/
+            case $n in *_pc) t=MK;; *) t=PE;; esac
+            (cd out && zip -r ../andROMEDA-CLICKER-$t.levipack $n)
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: andROMEDA-CLICKER
+          path: "*.levipack"
