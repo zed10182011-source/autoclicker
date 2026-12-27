@@ -81,7 +81,7 @@ jobs:
           namespace {
           #ifdef AC_PC
           const char *ID = "autoclicker_pc.main";
-          const char *TITLE = "ANDROMEDA CLICKER PC";
+          const char *TITLE = "MK";
           #else
           const char *ID = "autoclicker.main";
           const char *TITLE = "ANDROMEDA CLICKER";
@@ -593,7 +593,7 @@ jobs:
           {
             "type": "preload-native",
             "id": "autoclicker_pc",
-            "name": "ANDROMEDA CLICKER PC",
+            "name": "MK",
             "author": "zed (tg: ZedD1xy)",
             "version": "0.7.0",
             "entry": "libautoclicker_pc.so",
@@ -623,5 +623,3 @@ jobs:
         with:
           name: autoclicker
           path: "*.levipack"
-
-          
