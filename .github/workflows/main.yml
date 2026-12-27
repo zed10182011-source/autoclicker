@@ -12,6 +12,7 @@ jobs:
           import android.app.Activity;
           import android.view.MotionEvent;
           import android.view.View;
+          import android.view.ViewGroup;
           import java.lang.reflect.Field;
 
           public final class Hook implements View.OnCapturedPointerListener {
@@ -31,6 +32,19 @@ jobs:
                   if ((changed & 2) != 0) button(2, (now & 2) != 0);
                   if ((changed & 4) != 0) button(3, (now & 4) != 0);
                   return prev != null && prev.onCapturedPointer(v, e);
+              }
+
+              public static void resize(Activity a, String name, float s) {
+                  ViewGroup root = a.findViewById(android.R.id.content);
+                  if (root == null) return;
+                  for (int i = 0; i < root.getChildCount(); i++) {
+                      View v = root.getChildAt(i);
+                      CharSequence d = v.getContentDescription();
+                      if (d != null && name.contentEquals(d) && v.getScaleX() != s) {
+                          v.setScaleX(s);
+                          v.setScaleY(s);
+                      }
+                  }
               }
 
               public static String install(Activity a) {
@@ -81,10 +95,10 @@ jobs:
           namespace {
           #ifdef AC_PC
           const char *ID = "autoclicker_pc.main";
-          const char *TITLE = "MK";
+          const char *TITLE = "andROMEDA CLICKER MK";
           #else
           const char *ID = "autoclicker.main";
-          const char *TITLE = "ANDROMEDA CLICKER";
+          const char *TITLE = "andROMEDA CLICKER PE";
           const char *BUTTON = "autoclicker.button3";
           #endif
           constexpr int KEY_Q = 45;
@@ -92,9 +106,11 @@ jobs:
 
           std::atomic<int> gCps{15}, gSpread{3}, gAlpha{100};
           std::atomic<bool> gRandom{true}, gTap{true}, gUseQ{false};
-          std::atomic<bool> gEnabled{true}, gRun{false}, gToggled{false};
+          std::atomic<bool> gEnabled{true}, gRun{false};
+          std::atomic<int> gActive{0};                   // bit per active source
+          std::atomic<int> gSize{100};
           std::atomic<float> gX{-1}, gY{-1};          // attack point / last finger
-          std::atomic<int> gBindType{0}, gBindCode{0}; // 1 = key, 2 = mouse
+          std::atomic<int> gMouseMask{0}, gKey{0};      // bound mouse buttons 1..3, bound key
           std::atomic<long long> gCaptureFrom{0};      // 0 = not capturing
           std::mutex gMutex;
           std::map<int, std::pair<float, float>> gFingers;
@@ -109,8 +125,8 @@ jobs:
 
           void save() {
             std::ofstream(gFile) << gCps << ' ' << gSpread << ' ' << gRandom << ' ' << gTap << ' '
-                                 << gAlpha << ' ' << gUseQ << ' ' << gX << ' ' << gY << ' '
-                                 << gBindType << ' ' << gBindCode;
+                                 << gAlpha << ' ' << gUseQ << ' ' << gX << ' ' << gY << " 0 0 "
+                                 << gMouseMask << ' ' << gKey << ' ' << gSize;
           }
 
           void loadSettings() {
@@ -118,7 +134,11 @@ jobs:
             int c, s, a, bt, bc; bool r, t, q; float x, y;
             if (in >> c >> s >> r >> t >> a >> q >> x >> y >> bt >> bc) {
               gCps = c; gSpread = s; gRandom = r; gTap = t; gAlpha = a; gUseQ = q;
-              gX = x; gY = y; gBindType = bt; gBindCode = bc;
+              gX = x; gY = y;
+              int m, k, z;
+              if (in >> m >> k >> z) { gMouseMask = m; gKey = k; gSize = z; }
+              else if (bt == 2 && bc >= 1 && bc <= 3) gMouseMask = 1 << bc;
+              else if (bt == 1) gKey = bc;
             }
           }
 
@@ -126,10 +146,15 @@ jobs:
 
           void (*gHandle)(int, int, bool) = nullptr;
 
-          void press(bool down) {
+          // source: 0 = key / screen button, 1..3 = mouse buttons
+          void press(int source, bool down) {
             attachUi();
-            if (down) gToggled = gEnabled && (!gTap || !gToggled);
-            else if (!gTap) gToggled = false;
+            const int bit = 1 << source;
+            if (down) {
+              if (!gEnabled) return;
+              if (gTap) gActive.fetch_xor(bit);
+              else gActive.fetch_or(bit);
+            } else if (!gTap) gActive.fetch_and(~bit);
           }
 
           bool captureReady() {
@@ -156,17 +181,18 @@ jobs:
             });
           #endif
           #ifdef AC_PC
-            auto input = [](int type, int code, bool down) {
-              if (captureReady()) {
-                if (down) {
-                  gBindType = type; gBindCode = code; gCaptureFrom = 0;
-                  LOG("bound type=%d code=%d", type, code);
-                  save();
+              auto input = [](int type, int code, bool down) {
+                if (captureReady()) {
+                  if (type == 1 && down) {
+                    gKey = code; gCaptureFrom = 0;
+                    LOG("bound key %d", code);
+                    save();
+                  }
+                  return;
                 }
-                return;
-              }
-              if (type == gBindType && code == gBindCode) press(down);
-            };
+                if (type == 1 && code == gKey) press(0, down);
+                else if (type == 2 && code >= 1 && code <= 3 && (gMouseMask & (1 << code))) press(code, down);
+              };
             static auto handle = input;
             gHandle = input;
             pl::input::registerKeyCallback([](const pl::input::KeyEvent &e) {
@@ -175,9 +201,11 @@ jobs:
                 // escape and volume up are never bound
               if (e.keyCode != 111 && e.keyCode != 24 &&
                   !(gUseQ && e.keyCode == KEY_Q)) {
-                static std::atomic<int> held{0};
-                if (e.isKeyDown && held.exchange(e.keyCode) == e.keyCode) return false; // autorepeat
-                if (!e.isKeyDown) held = 0;
+                static std::atomic<bool> held{false};
+                if (e.keyCode == gKey && !captureReady()) {
+                  const bool was = held.exchange(e.isKeyDown);
+                  if (e.isKeyDown && was) return false; // autorepeat
+                }
                 handle(1, e.keyCode, e.isKeyDown);
               }
               return false;
@@ -185,9 +213,7 @@ jobs:
             pl::input::registerMouseCallback([](const pl::input::MouseEvent &e) {
               attachUi();
               LOG("mouse button=%d down=%d", e.button, e.isDown);
-              // accept any button press, including code 0; releases of code 0 only if bound
-                if (e.button != 0 || e.isDown || (gBindType == 2 && gBindCode == 0))
-                  handle(2, e.button, e.isDown);
+                handle(2, e.button, e.isDown);
               return false;
             });
           #endif
@@ -204,15 +230,16 @@ jobs:
                 .androidKeyCode(0)
                 .behavior(pl::modmenu::ButtonBehavior::Hold)
                 .sizeScale(1.0f, 1.0f)
-                .styleColors(0x00000000, 0x00000000, 0x00000000)
-                .textColor(0x00000000)
+                .styleColors(0x00FFFFFF, 0x00FFFFFF, 0x00FFFFFF)
+                .textColor(0x00FFFFFF)
+                .activeTextColor(0x00FFFFFF)
                 .svgIcon(std::string("<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'>") +
                          "<g opacity='" + op + "'>"
                          "<circle cx='32' cy='32' r='28' fill='#303030' stroke='#ffffff' stroke-width='6'/>"
                          "<circle cx='32' cy='32' r='10' fill='#ffffff'/></g></svg>")
                 .onEvent([](std::string_view, pl::modmenu::ButtonEvent event, float) {
-                  if (event == pl::modmenu::ButtonEvent::Down) press(true);
-                  else if (event == pl::modmenu::ButtonEvent::Up) press(false);
+                  if (event == pl::modmenu::ButtonEvent::Down) press(0, true);
+                  else if (event == pl::modmenu::ButtonEvent::Up) press(0, false);
                 })
                 .registerButton();
           }
@@ -337,13 +364,15 @@ jobs:
           std::atomic<bool> gUiReady{false};
 
           // Runs on the UI thread: the only place where events are dispatched.
-          #ifdef AC_PC
           #include "hook_dex.h"
+          #ifdef AC_PC
           // In a world the game captures the pointer and mods get no mouse events.
           void onCapturedButton(JNIEnv *, jclass, jint code, jboolean down) {
             LOG("captured mouse %d down=%d", code, down);
             if (gHandle) gHandle(2, code, down);
           }
+
+          #endif
 
           jclass loadHook(JNIEnv *env, jobject activity) {
             jclass classCls = env->FindClass("java/lang/Class");
@@ -359,19 +388,23 @@ jobs:
                 env->GetMethodID(loaderCls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"),
                 env->NewStringUTF("ac.Hook")));
             if (env->ExceptionCheck() || !cls) return nullptr;
+          #ifdef AC_PC
             JNINativeMethod m[] = {{const_cast<char *>("button"), const_cast<char *>("(IZ)V"),
                                     reinterpret_cast<void *>(onCapturedButton)}};
             if (env->RegisterNatives(cls, m, 1) != JNI_OK) return nullptr;
+          #endif
             return static_cast<jclass>(env->NewGlobalRef(cls));
           }
 
-          void installHook(JNIEnv *env) {
+          // UI thread: mouse hook (MK) or floating button size (PE).
+          void uiTick(JNIEnv *env) {
             static jclass cls = nullptr;
             static std::string last;
             jobject activity = findActivity(env);
             if (!activity) return;
             if (!cls) cls = loadHook(env, activity);
             if (cls) {
+          #ifdef AC_PC
               auto r = static_cast<jstring>(env->CallStaticObjectMethod(cls,
                   env->GetStaticMethodID(cls, "install", "(Landroid/app/Activity;)Ljava/lang/String;"),
                   activity));
@@ -380,14 +413,17 @@ jobs:
                 if (last != c) { last = c; LOG("hook: %s", c); }
                 env->ReleaseStringUTFChars(r, c);
               }
+          #else
+              env->CallStaticVoidMethod(cls,
+                  env->GetStaticMethodID(cls, "resize", "(Landroid/app/Activity;Ljava/lang/String;F)V"),
+                  activity, env->NewStringUTF(TITLE), static_cast<jfloat>(gSize.load() / 100.0f));
+          #endif
             }
             if (env->ExceptionCheck()) {
               LOG("hook: java exception");
-              env->ExceptionDescribe();
               env->ExceptionClear();
             }
           }
-          #endif
 
           int onUiEvents(int fd, int, void *) {
             static JavaVM *vm = findVm();
@@ -396,14 +432,12 @@ jobs:
             static jlong start = 0;
             while (read(fd, &cmd, 1) == 1) {
               if (!vm || vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) continue;
-          #ifdef AC_PC
               if (cmd & 4) {
                 env->PushLocalFrame(16);
-                installHook(env);
+                uiTick(env);
                 env->PopLocalFrame(nullptr);
                 continue;
               }
-          #endif
               const bool down = cmd & 1, q = cmd & 2;
               env->PushLocalFrame(8);
               if (down) start = uptime(env);
@@ -432,23 +466,22 @@ jobs:
 
           void clicker() {
             std::mt19937 rng{std::random_device{}()};
-            long long lastStatus = 0;
-            while (gRun) {
-              if (nowMs() - lastStatus >= 2000) {
-          #ifdef AC_PC
-                if (gUiReady) {
+              long long lastStatus = 0, lastTick = 0;
+              while (gRun) {
+                if (gUiReady && nowMs() - lastTick >= 500) {
                   const char cmd = 4;
                   if (write(gPipe[1], &cmd, 1) != 1) LOG("queue full");
+                  lastTick = nowMs();
                 }
-          #endif
-                lastStatus = nowMs();
-                LOG("status v070 ui=%d toggled=%d enabled=%d bind=%d/%d sent=%d", gUiReady.load(), gToggled.load(),
-                    gEnabled.load(), gBindType.load(), gBindCode.load(), gSent.load());
-              }
-              if (!gUiReady || !gToggled || !gEnabled || gCaptureFrom != 0) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                continue;
-              }
+                if (nowMs() - lastStatus >= 2000) {
+                  lastStatus = nowMs();
+                  LOG("status v080 ui=%d active=%d enabled=%d mouse=%d key=%d sent=%d", gUiReady.load(), gActive.load(),
+                      gEnabled.load(), gMouseMask.load(), gKey.load(), gSent.load());
+                }
+                if (!gUiReady || !gActive || !gEnabled || gCaptureFrom != 0) {
+                  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                  continue;
+                }
               int cps = gCps;
               int spread = gRandom ? gSpread.load() : 0;
               if (spread > 0) cps += std::uniform_int_distribution<int>(-spread, spread)(rng);
@@ -486,19 +519,20 @@ jobs:
               attachUi();
               pl::modmenu::ModuleBuilder(ID, TITLE)
                   .modId(getSelf().getId())
-                  .description("by zed (tg: ZedD1xy)")
+                  .description("Auto clicker")
                   .defaultEnabled(true)
                   .onToggle([](std::string_view, bool on) {
                     gEnabled = on;
-                    if (!on) { gToggled = false; gCaptureFrom = 0; }
+                    if (!on) { gActive = 0; gCaptureFrom = 0; }
                   })
           #ifdef AC_PC
-                  .config("capture", "Bind a keyboard key (after 1s)", pl::modmenu::ConfigType::Toggle, "false", "", "")
-                  .config("m1", "Bind: left mouse", pl::modmenu::ConfigType::Toggle, (gBindType == 2 && gBindCode == 1) ? "true" : "false", "", "")
-                  .config("m2", "Bind: right mouse", pl::modmenu::ConfigType::Toggle, (gBindType == 2 && gBindCode == 2) ? "true" : "false", "", "")
-                  .config("m3", "Bind: wheel click", pl::modmenu::ConfigType::Toggle, (gBindType == 2 && gBindCode == 3) ? "true" : "false", "", "")
+                  .config("capture", "Keyboard key (on = bind, off = unbind)", pl::modmenu::ConfigType::Toggle, gKey ? "true" : "false", "", "")
+                  .config("m1", "Bind: left mouse", pl::modmenu::ConfigType::Toggle, (gMouseMask & 2) ? "true" : "false", "", "")
+                  .config("m2", "Bind: right mouse", pl::modmenu::ConfigType::Toggle, (gMouseMask & 4) ? "true" : "false", "", "")
+                  .config("m3", "Bind: wheel click", pl::modmenu::ConfigType::Toggle, (gMouseMask & 8) ? "true" : "false", "", "")
                   .config("useq", "Use Q key instead", pl::modmenu::ConfigType::Toggle, gUseQ ? "true" : "false", "", "")
           #else
+                  .config("size", "Button size %", pl::modmenu::ConfigType::SliderInt, std::to_string(gSize.load()), "100", "500")
                   .config("alpha", "Button opacity", pl::modmenu::ConfigType::SliderInt, std::to_string(gAlpha.load()), "0", "100")
           #endif
                   .config("tap", "Press to toggle (off = hold)", pl::modmenu::ConfigType::Toggle, gTap ? "true" : "false", "", "")
@@ -511,27 +545,25 @@ jobs:
                     const bool on = (v == "true" || v == "1");
                     if (k == "m1" || k == "m2" || k == "m3") {
                       const int code = k[1] - '0';
-                      if (on) { gBindType = 2; gBindCode = code; gCaptureFrom = 0; LOG("bound mouse %d", code); }
-                      else if (gBindType == 2 && gBindCode == code) gBindType = 0;
-                      gToggled = false;
+                      if (on) gMouseMask.fetch_or(1 << code);
+                      else gMouseMask.fetch_and(~(1 << code));
+                      gActive = 0;
                     }
                     else if (k == "capture") {
-          #ifdef AC_PC
                       gCaptureFrom = on ? nowMs() + 1000 : 0;
-          #else
-                      gCaptureFrom = on ? nowMs() + 3000 : 0;
-          #endif
-                      gToggled = false;
+                      if (!on) gKey = 0;
+                      gActive = 0;
                     }
-                    else if (k == "tap") { gTap = on; gToggled = false; }
-                    else if (k == "useq") { gUseQ = on; gToggled = false; }
+                    else if (k == "tap") { gTap = on; gActive = 0; }
+                    else if (k == "useq") { gUseQ = on; gActive = 0; }
                     else if (k == "random") gRandom = on;
                     else if (k == "cps") gCps = std::atoi(v.c_str());
                     else if (k == "spread") gSpread = std::atoi(v.c_str());
           #ifndef AC_PC
+                    else if (k == "size") gSize = std::clamp(std::atoi(v.c_str()), 100, 500);
                     else if (k == "alpha") {
                       gAlpha = std::clamp(std::atoi(v.c_str()), 0, 100);
-                      gToggled = false;
+                      gActive = 0;
                       pl::modmenu::unregisterButton(BUTTON);
                       addButton();
                     }
@@ -547,7 +579,7 @@ jobs:
             }
 
             bool disable() {
-              gRun = false; gToggled = false;
+              gRun = false; gActive = 0;
               if (gThread.joinable()) gThread.join();
           #ifndef AC_PC
               pl::modmenu::unregisterButton(BUTTON);
@@ -580,9 +612,8 @@ jobs:
           {
             "type": "preload-native",
             "id": "autoclicker",
-            "name": "ANDROMEDA CLICKER",
-            "author": "zed (tg: ZedD1xy)",
-            "version": "0.7.0",
+            "name": "andROMEDA CLICKER PE",
+            "version": "0.8.0",
             "entry": "libautoclicker.so",
             "minecraft_versions": [],
             "overwrite_files": [],
@@ -593,9 +624,8 @@ jobs:
           {
             "type": "preload-native",
             "id": "autoclicker_pc",
-            "name": "MK",
-            "author": "zed (tg: ZedD1xy)",
-            "version": "0.7.0",
+            "name": "andROMEDA CLICKER MK",
+            "version": "0.8.0",
             "entry": "libautoclicker_pc.so",
             "minecraft_versions": [],
             "overwrite_files": [],
@@ -617,9 +647,10 @@ jobs:
             mkdir -p out/$n
             cp $n.json out/$n/manifest.json
             cp build/lib$n.so out/$n/
-            (cd out && zip -r ../$n.levipack $n)
+            case $n in *_pc) t=MK;; *) t=PE;; esac
+            (cd out && zip -r ../andROMEDA-CLICKER-$t.levipack $n)
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: autoclicker
+          name: andROMEDA-CLICKER
           path: "*.levipack"
