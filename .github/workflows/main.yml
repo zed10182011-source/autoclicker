@@ -4,15 +4,18 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - name: Write sources
         run: |
           cat > Hook.java <<'EOF_FILE'
           package ac;
 
           import android.app.Activity;
+          import android.graphics.Outline;
           import android.view.MotionEvent;
           import android.view.View;
           import android.view.ViewGroup;
+          import android.view.ViewOutlineProvider;
           import android.view.inspector.WindowInspector;
           import java.lang.reflect.Field;
           import java.util.WeakHashMap;
@@ -39,21 +42,29 @@ jobs:
                   // view -> {base width, base height, width we set, height we set}
                   private static final WeakHashMap<View, int[]> sizes = new WeakHashMap<>();
 
-                  public static String resize(Activity a, String name, float s) {
+                  public static String resize(Activity a, String name, float s, float alpha) {
                       int found = 0;
                       // button as a separate window (older launchers)
-                      for (View v : WindowInspector.getGlobalWindowViews()) found += apply(a, v, name, s);
+                      for (View v : WindowInspector.getGlobalWindowViews()) found += apply(a, v, name, s, alpha);
                       // button inside the game window (newer launchers)
                       ViewGroup root = a.findViewById(android.R.id.content);
                       if (root != null)
-                          for (int i = 0; i < root.getChildCount(); i++) found += apply(a, root.getChildAt(i), name, s);
+                          for (int i = 0; i < root.getChildCount(); i++) found += apply(a, root.getChildAt(i), name, s, alpha);
                       return "buttons found: " + found;
                   }
 
-                  private static int apply(Activity a, View v, String name, float s) {
+                  private static int apply(Activity a, View v, String name, float s, float alpha) {
                       CharSequence d = v.getContentDescription();
                       ViewGroup.LayoutParams p = v.getLayoutParams();
                       if (d == null || !name.contentEquals(d) || p == null || p.width <= 0 || p.height <= 0) return 0;
+                      if (alpha >= 0 && v instanceof ViewGroup) { // custom image: make it a circle
+                          v.setOutlineProvider(new ViewOutlineProvider() {
+                              @Override public void getOutline(View view, Outline o) { o.setOval(0, 0, view.getWidth(), view.getHeight()); }
+                          });
+                          v.setClipToOutline(true);
+                          v.setPadding(0, 0, 0, 0);
+                          for (int i = 0; i < ((ViewGroup) v).getChildCount(); i++) ((ViewGroup) v).getChildAt(i).setAlpha(alpha);
+                      }
                       int[] z = sizes.get(v);
                       // first time, or the launcher has set its own size again
                       if (z == null || p.width != z[2] || p.height != z[3]) z = new int[]{p.width, p.height, p.width, p.height};
@@ -105,6 +116,9 @@ jobs:
           #include <atomic>
           #include <chrono>
           #include <cstdlib>
+          #include <cmath>
+          #include <cstdio>
+          #include <deque>
           #include <filesystem>
           #include <fstream>
           #include <map>
@@ -114,26 +128,33 @@ jobs:
           #include <thread>
           #include <vector>
 
+          #include "image.h"
+
           namespace {
           #ifdef AC_PC
           const char *ID = "autoclicker_pc.main";
           const char *TITLE = "andROMEDA CLICKER MK";
-          constexpr int MAX_CPS = 1000;
+          constexpr int MAX_CPS = 350;
           #else
           const char *ID = "autoclicker.main";
           const char *TITLE = "andROMEDA CLICKER PE";
-          constexpr int MAX_CPS = 1000;
+          constexpr int MAX_CPS = 350;
           const char *BUTTON = "autoclicker.button3";
           #endif
           constexpr int KEY_Q = 45;
           constexpr int MY_POINTER = 9;
 
-          std::atomic<int> gCps{15}, gSpread{3}, gAlpha{100};
-          std::atomic<bool> gRandom{true}, gTap{true}, gUseQ{false};
+          std::atomic<int> gManual{0};                   // real clicks of the player
+          std::atomic<int> gMin{12}, gMax{18}, gAlpha{100};
+          std::atomic<bool> gTap{true}, gUseQ{false};
           std::atomic<bool> gEnabled{true}, gRun{false};
           std::atomic<int> gActive{0};                   // bit per active source
           std::atomic<int> gSize{100};
           std::atomic<bool> gShowCps{true};
+          std::atomic<bool> gAttack{false};   // PE: tap the attack button instead of Q
+          std::atomic<long long> gPointFrom{0}; // != 0: waiting for the tap on it
+          std::atomic<int> gCpsSize{40}, gCpsAlpha{100}, gCpsColor{0xFFFFFF};
+          std::atomic<float> gCpsX{-1}, gCpsY{-1};     // -1 = default place
           std::atomic<float> gX{-1}, gY{-1};          // attack point / last finger
           std::atomic<int> gMouseMask{0}, gKey{0};      // bound mouse buttons 1..3, bound key
           std::atomic<long long> gCaptureFrom{0};      // 0 = not capturing
@@ -149,22 +170,32 @@ jobs:
           }
 
           void save() {
-            std::ofstream(gFile) << gCps << ' ' << gSpread << ' ' << gRandom << ' ' << gTap << ' '
+            std::ofstream(gFile) << gMin << " 0 0 " << gTap << ' '
                                  << gAlpha << ' ' << gUseQ << ' ' << gX << ' ' << gY << " 0 0 "
-                                 << gMouseMask << ' ' << gKey << ' ' << gSize << ' ' << gShowCps;
+                                 << gMouseMask << ' ' << gKey << ' ' << gSize << ' ' << gShowCps << ' '
+                                 << gCpsSize << ' ' << gCpsX << ' ' << gCpsY << ' ' << gMin << ' ' << gMax << ' ' << gAttack << ' ' << gCpsAlpha << ' ' << gCpsColor;
           }
 
           void loadSettings() {
             std::ifstream in(gFile);
             int c, s, a, bt, bc; bool r, t, q; float x, y;
             if (in >> c >> s >> r >> t >> a >> q >> x >> y >> bt >> bc) {
-              gCps = c; gSpread = s; gRandom = r; gTap = t; gAlpha = a; gUseQ = q;
+              const int spread = r ? s : 0; // settings of versions before 0.9
+              gMin = std::clamp(c - spread, 5, MAX_CPS); gMax = std::clamp(c + spread, 5, MAX_CPS); gTap = t; gAlpha = a; gUseQ = q;
               gX = x; gY = y;
               int m, k, z;
               if (in >> m >> k >> z) {
                 gMouseMask = m; gKey = k; gSize = z;
                 bool show;
                 if (in >> show) gShowCps = show;
+                int size; float px, py;
+                if (in >> size >> px >> py) { gCpsSize = size; gCpsX = px; gCpsY = py; }
+                int lo, hi;
+                if (in >> lo >> hi) { gMin = std::clamp(lo, 5, MAX_CPS); gMax = std::clamp(hi, 5, MAX_CPS); }
+                bool attack;
+                if (in >> attack) gAttack = attack;
+                int opacity, color;
+                if (in >> opacity >> color) { gCpsAlpha = opacity; gCpsColor = color; }
               }
               else if (bt == 2 && bc >= 1 && bc <= 3) gMouseMask = 1 << bc;
               else if (bt == 1) gKey = bc;
@@ -196,8 +227,30 @@ jobs:
             if (done) return;
             done = true;
           #ifndef AC_PC
-            pl::input::registerTouchCallback([](const pl::input::TouchEvent &) {
+            pl::input::registerTouchCallback([](const pl::input::TouchEvent &e) {
               attachUi();
+              struct Down { long long time; float x, y; };
+              static std::map<int, Down> downs; // guarded by gMutex
+              const int action = e.action & 0xff;
+              const long long from = gPointFrom;
+              if (from != 0 && action == 0 && nowMs() >= from) {
+                gX = e.x; gY = e.y; gPointFrom = 0; gAttack = true;
+                save();
+              }
+              std::lock_guard<std::mutex> lock(gMutex);
+              if (action == 0) gFingers.clear();
+              if (action == 0 || action == 2 || action == 5) gFingers[e.pointerId] = {e.x, e.y};
+              else if (action == 1 || action == 3) gFingers.clear();
+              else if (action == 6) gFingers.erase(e.pointerId);
+              if (action == 0 || action == 5) downs[e.pointerId] = {nowMs(), e.x, e.y};
+              else if (action == 1 || action == 6) {
+                auto it = downs.find(e.pointerId);
+                if (it != downs.end()) {
+                  if (nowMs() - it->second.time < 250 && std::hypot(e.x - it->second.x, e.y - it->second.y) < 30.0f)
+                    ++gManual;
+                  downs.erase(it);
+                }
+              } else if (action == 3) downs.clear();
               return false;
             });
           #endif
@@ -211,6 +264,7 @@ jobs:
           #endif
           #ifdef AC_PC
               auto input = [](int type, int code, bool down) {
+              if (type == 2 && down && (code == 1 || code == 2)) ++gManual;
                 if (captureReady()) {
                   if (type == 1 && down) {
                     gKey = code; gCaptureFrom = 0;
@@ -252,7 +306,8 @@ jobs:
           void addButton() {
             // Transparent background: only the SVG circle is visible, with its own opacity.
             const std::string op = std::to_string(gAlpha.load() / 100.0f);
-            pl::modmenu::ButtonBuilder(BUTTON, TITLE)
+            pl::modmenu::ButtonBuilder button(BUTTON, TITLE);
+            button
                 .modId(gModId)
                 .moduleId(ID)
                 .label("")
@@ -270,7 +325,9 @@ jobs:
                   if (event == pl::modmenu::ButtonEvent::Down) press(0, true);
                   else if (event == pl::modmenu::ButtonEvent::Up) press(0, false);
                 })
-                .registerButton();
+                ;
+            if (kImageSize) button.pngIcon({kImage, kImageSize}); // button.png from the repository
+            (void)button.registerButton();
           }
           #endif
 
@@ -322,10 +379,8 @@ jobs:
             env->CallBooleanMethod(activity, env->GetMethodID(ac, "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z"), ev);
           }
 
-          #ifdef AC_PC
-          // PC mod only.
-          // PC mod: a left mouse button click.
-          // Window.superDispatchTouchEvent skips Activity, so our callbacks should not see it.
+          // A touch (PE) or a left mouse click (MK). Window.superDispatchTouchEvent skips
+          // Activity, so our callbacks do not see it.
           void sendPointer(JNIEnv *env, jobject activity, bool down, jlong start) {
           #ifdef AC_PC
             std::map<int, std::pair<float, float>> fingers;
@@ -372,17 +427,12 @@ jobs:
             env->CallBooleanMethod(window, env->GetMethodID(winCls, "superDispatchTouchEvent", "(Landroid/view/MotionEvent;)Z"), ev);
           }
 
-          #endif
 
           void send(JNIEnv *env, bool q, bool down, jlong start) {
             env->PushLocalFrame(64);
             if (jobject activity = findActivity(env)) {
-              #ifdef AC_PC
-                if (q) sendQ(env, activity, down, start);
+              if (q) sendQ(env, activity, down, start);
               else sendPointer(env, activity, down, start);
-          #else
-                sendQ(env, activity, down, start);
-          #endif
             }
             if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
             env->PopLocalFrame(nullptr);
@@ -426,28 +476,61 @@ jobs:
             return static_cast<jclass>(env->NewGlobalRef(cls));
           }
 
-          // Own CPS counter: clicks the mod sent per second, drawn at the top centre.
-          void showCps() {
-            static int lastSent = 0;
-            static long long lastTime = 0;
-            const long long now = nowMs();
-            const int sent = gSent;
-            const long long passed = now - lastTime;
-            if (passed < 400) return;
-            const int cps = static_cast<int>((sent - lastSent) * 1000LL / passed);
-            lastSent = sent; lastTime = now;
+          std::string hexColor(int rgb) {
+            char text[10];
+            std::snprintf(text, sizeof(text), "#FF%06X", rgb & 0xFFFFFF);
+            return text;
+          }
+
+          // Own CPS counter: clicks the mod sent per second. Move it in the launcher's HUD editor.
+          int gShownCps = 0;
+
+          void drawCps() {
             std::vector<pl::modmenu::DrawCommand> cmds;
+            std::vector<pl::modmenu::HudEditorElement> elements;
             if (gShowCps && gEnabled) {
+              const float size = static_cast<float>(gCpsSize.load());
+              const float width = size * 5.5f, height = size * 1.2f;
+              // -20000 = screen centre
+              const float x = gCpsX < 0 ? -20000.0f - width / 2 : gCpsX.load();
+              const float y = gCpsY < 0 ? 24.0f : gCpsY.load();
               pl::modmenu::DrawCommand c{};
               c.type = pl::modmenu::DrawCommandType::Text;
-              c.x = -20000.0f; c.y = 60.0f; // x: screen centre
-              c.w = -2.0f;                  // centred text
-              c.size = 40.0f;
-              c.color = 0xFFFFFFFF;
-              c.text = "CPS: " + std::to_string(cps);
+              c.x = x; c.y = y + size * 0.9f; // text baseline
+              c.size = size;
+              c.color = (static_cast<std::uint32_t>(gCpsAlpha.load() * 255 / 100) << 24) | gCpsColor.load();
+              c.text = "CPS: " + std::to_string(gShownCps);
               cmds.push_back(c);
+              pl::modmenu::HudEditorElement e{};
+              e.elementId = "cps";
+              e.displayName = "CPS";
+              e.x = x; e.y = y;
+              e.width = width; e.height = height;
+              elements.push_back(e);
+            }
+            const long long from = gPointFrom;
+            if (from != 0 && nowMs() >= from) {
+              pl::modmenu::DrawCommand h{};
+              h.type = pl::modmenu::DrawCommandType::Text;
+              h.x = -20000.0f; h.y = -20000.0f; h.w = -2.0f; // screen centre
+              h.size = 48.0f;
+              h.color = 0xFFFFFF00;
+              h.text = "Нажмите на кнопку атаки";
+              cmds.push_back(h);
             }
             pl::modmenu::submitDrawCommands(ID, cmds);
+            pl::modmenu::submitHudEditorElements(ID, elements);
+          }
+
+          void showCps() {
+            static std::deque<std::pair<long long, int>> hist; // time, total clicks
+            const long long now = nowMs();
+            const int total = gSent + gManual;
+            hist.emplace_back(now, total);
+            while (hist.size() > 2 && now - hist[1].first >= 1000) hist.pop_front();
+            const long long passed = now - hist.front().first;
+            if (passed >= 400) gShownCps = static_cast<int>((total - hist.front().second) * 1000LL / passed);
+            drawCps();
           }
 
           // UI thread: mouse hook (MK) or floating button size (PE).
@@ -470,8 +553,9 @@ jobs:
               }
           #else
               auto r = static_cast<jstring>(env->CallStaticObjectMethod(cls,
-                  env->GetStaticMethodID(cls, "resize", "(Landroid/app/Activity;Ljava/lang/String;F)Ljava/lang/String;"),
-                  activity, env->NewStringUTF(TITLE), static_cast<jfloat>(gSize.load() / 100.0f)));
+                  env->GetStaticMethodID(cls, "resize", "(Landroid/app/Activity;Ljava/lang/String;FF)Ljava/lang/String;"),
+                  activity, env->NewStringUTF(TITLE), static_cast<jfloat>(gSize.load() / 100.0f),
+                  static_cast<jfloat>(kImageSize ? gAlpha.load() / 100.0f : -1.0f)));
               if (!env->ExceptionCheck() && r) {
                 const char *c = env->GetStringUTFChars(r, nullptr);
                 if (last != c) { last = c; LOG("size: %s", c); }
@@ -538,21 +622,23 @@ jobs:
                 }
                 if (nowMs() - lastStatus >= 2000) {
                   lastStatus = nowMs();
-                  LOG("status v085 ui=%d active=%d enabled=%d mouse=%d key=%d sent=%d", gUiReady.load(), gActive.load(),
+                  LOG("status v110 ui=%d active=%d enabled=%d mouse=%d key=%d sent=%d", gUiReady.load(), gActive.load(),
                       gEnabled.load(), gMouseMask.load(), gKey.load(), gSent.load());
                 }
-                if (!gUiReady || !gActive || !gEnabled || gCaptureFrom != 0) {
+                if (!gUiReady || !gActive || !gEnabled || gCaptureFrom != 0 || gPointFrom != 0) {
                   std::this_thread::sleep_for(std::chrono::milliseconds(5));
                   continue;
                 }
-              int cps = gCps;
-              int spread = gRandom ? gSpread.load() : 0;
-              if (spread > 0) cps += std::uniform_int_distribution<int>(-spread, spread)(rng);
-              cps = std::clamp(cps, 5, MAX_CPS);
+              const int lo = std::min(gMin.load(), gMax.load()), hi = std::max(gMin.load(), gMax.load());
+              const int cps = std::clamp(std::uniform_int_distribution<int>(lo, hi)(rng), 5, MAX_CPS);
               auto period = std::chrono::microseconds(1000000 / cps);
               auto begin = std::chrono::steady_clock::now();
               if (gPending > 8) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); continue; }
+          #ifdef AC_PC
               const bool q = gUseQ;
+          #else
+              const bool q = !gAttack;
+          #endif
               post(q, true);
               std::this_thread::sleep_until(begin + period / 2);
               post(q, false);
@@ -597,13 +683,17 @@ jobs:
                   .config("useq", "Use Q key instead", pl::modmenu::ConfigType::Toggle, gUseQ ? "true" : "false", "", "")
           #else
                   .config("size", "Button size %", pl::modmenu::ConfigType::SliderInt, std::to_string(gSize.load()), "100", "500")
+                  .config("setpoint", "Set attack button (close menu, wait 3s, tap it)", pl::modmenu::ConfigType::Toggle, "false", "", "")
+                  .config("attack", "Click attack button (off = Q key)", pl::modmenu::ConfigType::Toggle, gAttack ? "true" : "false", "", "")
                   .config("alpha", "Button opacity", pl::modmenu::ConfigType::SliderInt, std::to_string(gAlpha.load()), "0", "100")
           #endif
                   .config("showcps", "Show CPS", pl::modmenu::ConfigType::Toggle, gShowCps ? "true" : "false", "", "")
+                  .config("cpssize", "CPS counter size", pl::modmenu::ConfigType::SliderInt, std::to_string(gCpsSize.load()), "20", "150")
+                  .config("cpsalpha", "CPS counter opacity", pl::modmenu::ConfigType::SliderInt, std::to_string(gCpsAlpha.load()), "0", "100")
+                  .config("cpscolor", "CPS counter color", pl::modmenu::ConfigType::Color, hexColor(gCpsColor), "", "")
                   .config("tap", "Press to toggle (off = hold)", pl::modmenu::ConfigType::Toggle, gTap ? "true" : "false", "", "")
-                  .config("cps", "CPS", pl::modmenu::ConfigType::SliderInt, std::to_string(gCps.load()), "5", std::to_string(MAX_CPS))
-                  .config("random", "Random CPS", pl::modmenu::ConfigType::Toggle, gRandom ? "true" : "false", "", "")
-                  .config("spread", "Spread +/-", pl::modmenu::ConfigType::SliderInt, std::to_string(gSpread.load()), "0", "50")
+                  .config("mincps", "Min CPS", pl::modmenu::ConfigType::SliderInt, std::to_string(gMin.load()), "5", std::to_string(MAX_CPS))
+                  .config("maxcps", "Max CPS", pl::modmenu::ConfigType::SliderInt, std::to_string(gMax.load()), "5", std::to_string(MAX_CPS))
                   .onConfigChanged([](auto, auto key, auto value) {
                     attachUi();
                     std::string k(key), v(value);
@@ -619,12 +709,22 @@ jobs:
                       if (!on) gKey = 0;
                       gActive = 0;
                     }
-                    else if (k == "showcps") gShowCps = on;
+                    else if (k == "mincps") gMin = std::clamp(std::atoi(v.c_str()), 5, MAX_CPS);
+                    else if (k == "maxcps") gMax = std::clamp(std::atoi(v.c_str()), 5, MAX_CPS);
+                    else if (k == "setpoint") { gPointFrom = on ? nowMs() + 3000 : 0; gActive = 0; }
+                    else if (k == "attack") { gAttack = on; gActive = 0; }
+                    else if (k == "cpsalpha") { gCpsAlpha = std::clamp(std::atoi(v.c_str()), 0, 100); drawCps(); }
+                    else if (k == "cpscolor") {
+                      // "#AARRGGBB" or "#RRGGBB"; opacity has its own slider
+                      if (!v.empty() && v[0] == '#') gCpsColor = static_cast<int>(std::strtoul(v.c_str() + 1, nullptr, 16) & 0xFFFFFF);
+                      drawCps();
+                    }
+                    else if (k == "showcps") { gShowCps = on; drawCps(); }
+                    else if (k == "cpssize") { gCpsSize = std::clamp(std::atoi(v.c_str()), 20, 150); drawCps(); }
+                    else if (k == "hudPosX") { gCpsX = std::strtof(v.c_str(), nullptr); drawCps(); }
+                    else if (k == "hudPosY") { gCpsY = std::strtof(v.c_str(), nullptr); drawCps(); }
                     else if (k == "tap") { gTap = on; gActive = 0; }
                     else if (k == "useq") { gUseQ = on; gActive = 0; }
-                    else if (k == "random") gRandom = on;
-                    else if (k == "cps") gCps = std::atoi(v.c_str());
-                    else if (k == "spread") gSpread = std::atoi(v.c_str());
           #ifndef AC_PC
                     else if (k == "size") gSize = std::clamp(std::atoi(v.c_str()), 100, 500);
                     else if (k == "alpha") {
@@ -679,7 +779,7 @@ jobs:
             "type": "preload-native",
             "id": "autoclicker",
             "name": "andROMEDA CLICKER PE",
-            "version": "0.8.5",
+            "version": "1.1.0",
             "entry": "libautoclicker.so",
             "minecraft_versions": [],
             "overwrite_files": [],
@@ -691,7 +791,7 @@ jobs:
             "type": "preload-native",
             "id": "autoclicker_pc",
             "name": "andROMEDA CLICKER MK",
-            "version": "0.8.5",
+            "version": "1.1.0",
             "entry": "libautoclicker_pc.so",
             "minecraft_versions": [],
             "overwrite_files": [],
@@ -707,6 +807,7 @@ jobs:
           javac --release 8 -cp $JAR -d classes Hook.java
           $D8 --min-api 31 --lib $JAR --output . classes/ac/*.class
           python3 -c "d=open('classes.dex','rb').read(); open('hook_dex.h','w').write('static const unsigned char kHookDex[] = {' + ','.join(map(str,d)) + '};')"
+          python3 -c "import os; d=open('button.png','rb').read() if os.path.exists('button.png') else b''; open('image.h','w').write('static const unsigned char kImage[] = {' + ','.join(map(str,d+bytes(1))) + '}; static const unsigned kImageSize = ' + str(len(d)) + ';')"
           cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-31 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-include stdlib.h"
           cmake --build build --target autoclicker autoclicker_pc -j4
           for n in autoclicker autoclicker_pc; do
