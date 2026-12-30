@@ -11,6 +11,17 @@ jobs:
           package ac;
 
           import android.app.Activity;
+          import android.app.Fragment;
+          import android.content.Intent;
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
+          import android.graphics.ImageDecoder;
+          import android.graphics.drawable.BitmapDrawable;
+          import android.os.Bundle;
+          import android.widget.Toast;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
           import android.graphics.Outline;
           import android.view.MotionEvent;
           import android.view.View;
@@ -42,42 +53,125 @@ jobs:
                   // view -> {base width, base height, width we set, height we set}
                   private static final WeakHashMap<View, int[]> sizes = new WeakHashMap<>();
 
-                  public static String resize(Activity a, String name, float s, float alpha) {
-                      int found = 0;
-                      // button as a separate window (older launchers)
-                      for (View v : WindowInspector.getGlobalWindowViews()) found += apply(a, v, name, s, alpha);
-                      // button inside the game window (newer launchers)
-                      ViewGroup root = a.findViewById(android.R.id.content);
-                      if (root != null)
-                          for (int i = 0; i < root.getChildCount(); i++) found += apply(a, root.getChildAt(i), name, s, alpha);
-                      return "buttons found: " + found;
+                  private static final Bitmap[] cache = new Bitmap[3];
+              private static final long[] stamp = new long[3];
+
+              private static File file(Activity a, int slot) { return new File(a.getFilesDir(), "ac_img" + slot + ".png"); }
+
+              private static Bitmap load(Activity a, int slot) {
+                  File f = file(a, slot);
+                  if (!f.exists()) return null;
+                  if (cache[slot] == null || stamp[slot] != f.lastModified()) {
+                      cache[slot] = BitmapFactory.decodeFile(f.getPath());
+                      stamp[slot] = f.lastModified();
+                  }
+                  return cache[slot];
+              }
+
+              public static void reset(Activity a) {
+                  for (int i = 1; i <= 2; i++) { file(a, i).delete(); cache[i] = null; }
+                  Toast.makeText(a, "Свои картинки убраны", Toast.LENGTH_SHORT).show();
+              }
+
+              public static void pick(Activity a, int slot) {
+                  Picker p = new Picker();
+                  p.slot = slot;
+                  a.getFragmentManager().beginTransaction().add(p, "ac_pick").commitAllowingStateLoss();
+              }
+
+              // invisible helper: opens the gallery and receives the chosen photo
+              public static class Picker extends Fragment {
+                  int slot;
+
+                  @Override public void onCreate(Bundle b) {
+                      super.onCreate(b);
+                      setRetainInstance(true);
+                      if (b != null) return;
+                      try {
+                          Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+                          i.setType("image/*");
+                          startActivityForResult(i, 1);
+                      } catch (Throwable t) {
+                          Toast.makeText(getActivity(), "Не удалось открыть галерею", Toast.LENGTH_LONG).show();
+                      }
                   }
 
-                  private static int apply(Activity a, View v, String name, float s, float alpha) {
-                      CharSequence d = v.getContentDescription();
-                      ViewGroup.LayoutParams p = v.getLayoutParams();
-                      if (d == null || !name.contentEquals(d) || p == null || p.width <= 0 || p.height <= 0) return 0;
-                      if (alpha >= 0 && v instanceof ViewGroup) { // custom image: make it a circle
-                          v.setOutlineProvider(new ViewOutlineProvider() {
-                              @Override public void getOutline(View view, Outline o) { o.setOval(0, 0, view.getWidth(), view.getHeight()); }
-                          });
-                          v.setClipToOutline(true);
-                          v.setPadding(0, 0, 0, 0);
-                          for (int i = 0; i < ((ViewGroup) v).getChildCount(); i++) ((ViewGroup) v).getChildAt(i).setAlpha(alpha);
+                  @Override public void onActivityResult(int request, int result, Intent data) {
+                      Activity a = getActivity();
+                      if (result == Activity.RESULT_OK && data != null && data.getData() != null) {
+                          try {
+                              Bitmap bm = ImageDecoder.decodeBitmap(
+                                  ImageDecoder.createSource(a.getContentResolver(), data.getData()),
+                                  new ImageDecoder.OnHeaderDecodedListener() {
+                                      @Override public void onHeaderDecoded(ImageDecoder d, ImageDecoder.ImageInfo info, ImageDecoder.Source src) {
+                                          d.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                                          int w = info.getSize().getWidth(), h = info.getSize().getHeight();
+                                          float k = Math.min(1f, 512f / Math.min(w, h));
+                                          d.setTargetSize(Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)));
+                                      }
+                                  });
+                              int side = Math.min(bm.getWidth(), bm.getHeight());
+                              Bitmap square = Bitmap.createBitmap(bm, (bm.getWidth() - side) / 2, (bm.getHeight() - side) / 2, side, side);
+                              try (FileOutputStream out = new FileOutputStream(file(a, slot))) {
+                                  square.compress(Bitmap.CompressFormat.PNG, 100, out);
+                              }
+                              cache[slot] = null;
+                              Toast.makeText(a, "Картинка " + slot + " сохранена", Toast.LENGTH_SHORT).show();
+                          } catch (IOException | RuntimeException e) {
+                              Toast.makeText(a, "Не удалось загрузить фото", Toast.LENGTH_LONG).show();
+                          }
                       }
-                      int[] z = sizes.get(v);
-                      // first time, or the launcher has set its own size again
-                      if (z == null || p.width != z[2] || p.height != z[3]) z = new int[]{p.width, p.height, p.width, p.height};
-                      int w = Math.round(z[0] * s), h = Math.round(z[1] * s);
-                      sizes.put(v, z);
-                      if (w != p.width || h != p.height) {
-                          p.width = z[2] = w;
-                          p.height = z[3] = h;
-                          if (v.getParent() instanceof ViewGroup) v.setLayoutParams(p);
-                          else a.getWindowManager().updateViewLayout(v, p);
-                      }
-                      return 1;
+                      getFragmentManager().beginTransaction().remove(this).commitAllowingStateLoss();
                   }
+              }
+
+              public static String resize(Activity a, String name, float s, float alpha, boolean builtin, boolean pressed) {
+                  Bitmap b = load(a, pressed ? 2 : 1);
+                  if (b == null && pressed) b = load(a, 1);
+                  int found = 0;
+                  // button as a separate window (older launchers)
+                  for (View v : WindowInspector.getGlobalWindowViews()) found += apply(a, v, name, s, alpha, builtin, b);
+                  // button inside the game window (newer launchers)
+                  ViewGroup root = a.findViewById(android.R.id.content);
+                  if (root != null)
+                      for (int i = 0; i < root.getChildCount(); i++) found += apply(a, root.getChildAt(i), name, s, alpha, builtin, b);
+                  return "buttons found: " + found;
+              }
+
+              private static int apply(Activity a, View v, String name, float s, float alpha, boolean builtin, Bitmap b) {
+                  CharSequence d = v.getContentDescription();
+                  ViewGroup.LayoutParams p = v.getLayoutParams();
+                  if (d == null || !name.contentEquals(d) || p == null || p.width <= 0 || p.height <= 0) return 0;
+                  int[] z = sizes.get(v);
+                  // first time, or the launcher has set its own size again
+                  if (z == null || p.width != z[2] || p.height != z[3]) z = new int[]{p.width, p.height, p.width, p.height};
+                  int w = Math.round(z[0] * s), h = Math.round(z[1] * s);
+                  sizes.put(v, z);
+                  if (w != p.width || h != p.height) {
+                      p.width = z[2] = w;
+                      p.height = z[3] = h;
+                      if (v.getParent() instanceof ViewGroup) v.setLayoutParams(p);
+                      else a.getWindowManager().updateViewLayout(v, p);
+                  }
+                  if (b != null || builtin) { // picture: make it a circle
+                      v.setOutlineProvider(new ViewOutlineProvider() {
+                          @Override public void getOutline(View view, Outline o) { o.setOval(0, 0, view.getWidth(), view.getHeight()); }
+                      });
+                      v.setClipToOutline(true);
+                      if (b == null) v.setPadding(0, 0, 0, 0);
+                      if (v instanceof ViewGroup)
+                          for (int i = 0; i < ((ViewGroup) v).getChildCount(); i++)
+                              ((ViewGroup) v).getChildAt(i).setAlpha(b != null ? 0f : alpha);
+                  }
+                  if (b != null) { // own photo drawn over the button
+                      BitmapDrawable pic = new BitmapDrawable(a.getResources(), b);
+                      pic.setBounds(0, 0, w, h);
+                      pic.setAlpha(Math.round(alpha * 255));
+                      v.getOverlay().clear();
+                      v.getOverlay().add(pic);
+                  }
+                  return 1;
+              }
 
               public static String install(Activity a) {
                   try {
@@ -117,6 +211,7 @@ jobs:
           #include <chrono>
           #include <cstdlib>
           #include <cmath>
+          #include <cstdio>
           #include <deque>
           #include <filesystem>
           #include <fstream>
@@ -140,19 +235,18 @@ jobs:
           constexpr int MAX_CPS = 350;
           const char *BUTTON = "autoclicker.button3";
           #endif
-          constexpr int KEY_Q = 45;
           constexpr int MY_POINTER = 9;
 
           std::atomic<int> gManual{0};                   // real clicks of the player
           std::atomic<int> gMin{12}, gMax{18}, gAlpha{100};
-          std::atomic<bool> gTap{true}, gUseQ{false};
+          std::atomic<bool> gTap{true};
+          std::atomic<int> gPick{0};                    // 1, 2 = choose picture, 3 = remove
           std::atomic<bool> gEnabled{true}, gRun{false};
           std::atomic<int> gActive{0};                   // bit per active source
           std::atomic<int> gSize{100};
           std::atomic<bool> gShowCps{true};
-          std::atomic<bool> gAttack{false};   // PE: tap the attack button instead of Q
           std::atomic<long long> gPointFrom{0}; // != 0: waiting for the tap on it
-          std::atomic<int> gCpsSize{40};
+          std::atomic<int> gCpsSize{40}, gCpsAlpha{100}, gCpsColor{0xFFFFFF};
           std::atomic<float> gCpsX{-1}, gCpsY{-1};     // -1 = default place
           std::atomic<float> gX{-1}, gY{-1};          // attack point / last finger
           std::atomic<int> gMouseMask{0}, gKey{0};      // bound mouse buttons 1..3, bound key
@@ -170,9 +264,9 @@ jobs:
 
           void save() {
             std::ofstream(gFile) << gMin << " 0 0 " << gTap << ' '
-                                 << gAlpha << ' ' << gUseQ << ' ' << gX << ' ' << gY << " 0 0 "
+                                 << gAlpha << " 0 " << ' ' << gX << ' ' << gY << " 0 0 "
                                  << gMouseMask << ' ' << gKey << ' ' << gSize << ' ' << gShowCps << ' '
-                                 << gCpsSize << ' ' << gCpsX << ' ' << gCpsY << ' ' << gMin << ' ' << gMax << ' ' << gAttack;
+                                 << gCpsSize << ' ' << gCpsX << ' ' << gCpsY << ' ' << gMin << ' ' << gMax << ' ' << 0 << ' ' << gCpsAlpha << ' ' << gCpsColor;
           }
 
           void loadSettings() {
@@ -180,7 +274,7 @@ jobs:
             int c, s, a, bt, bc; bool r, t, q; float x, y;
             if (in >> c >> s >> r >> t >> a >> q >> x >> y >> bt >> bc) {
               const int spread = r ? s : 0; // settings of versions before 0.9
-              gMin = std::clamp(c - spread, 5, MAX_CPS); gMax = std::clamp(c + spread, 5, MAX_CPS); gTap = t; gAlpha = a; gUseQ = q;
+              gMin = std::clamp(c - spread, 5, MAX_CPS); gMax = std::clamp(c + spread, 5, MAX_CPS); gTap = t; gAlpha = a;
               gX = x; gY = y;
               int m, k, z;
               if (in >> m >> k >> z) {
@@ -191,8 +285,10 @@ jobs:
                 if (in >> size >> px >> py) { gCpsSize = size; gCpsX = px; gCpsY = py; }
                 int lo, hi;
                 if (in >> lo >> hi) { gMin = std::clamp(lo, 5, MAX_CPS); gMax = std::clamp(hi, 5, MAX_CPS); }
-                bool attack;
-                if (in >> attack) gAttack = attack;
+                bool unused;
+                in >> unused;
+                int opacity, color;
+                if (in >> opacity >> color) { gCpsAlpha = opacity; gCpsColor = color; }
               }
               else if (bt == 2 && bc >= 1 && bc <= 3) gMouseMask = 1 << bc;
               else if (bt == 1) gKey = bc;
@@ -202,6 +298,7 @@ jobs:
           void attachUi();
 
           void (*gHandle)(int, int, bool) = nullptr;
+          int gPipe[2] = {-1, -1};
 
           // source: 0 = key / screen button, 1..3 = mouse buttons
           void press(int source, bool down) {
@@ -212,6 +309,10 @@ jobs:
               if (gTap) gActive.fetch_xor(bit);
               else gActive.fetch_or(bit);
             } else if (!gTap) gActive.fetch_and(~bit);
+          #ifndef AC_PC
+            const char tick = 4; // redraw now: second picture
+            if (write(gPipe[1], &tick, 1) != 1) LOG("queue full");
+          #endif
           }
 
           bool captureReady() {
@@ -231,7 +332,7 @@ jobs:
               const int action = e.action & 0xff;
               const long long from = gPointFrom;
               if (from != 0 && action == 0 && nowMs() >= from) {
-                gX = e.x; gY = e.y; gPointFrom = 0; gAttack = true;
+                gX = e.x; gY = e.y; gPointFrom = 0;
                 save();
               }
               std::lock_guard<std::mutex> lock(gMutex);
@@ -279,8 +380,7 @@ jobs:
               attachUi();
               LOG("key code=%d down=%d", e.keyCode, e.isKeyDown);
                 // escape and volume up are never bound
-              if (e.keyCode != 111 && e.keyCode != 24 &&
-                  !(gUseQ && e.keyCode == KEY_Q)) {
+              if (e.keyCode != 111 && e.keyCode != 24) {
                 static std::atomic<bool> held{false};
                 if (e.keyCode == gKey && !captureReady()) {
                   const bool was = held.exchange(e.isKeyDown);
@@ -300,6 +400,7 @@ jobs:
           }
 
           #ifndef AC_PC
+          void addButton();
           void addButton() {
             // Transparent background: only the SVG circle is visible, with its own opacity.
             const std::string op = std::to_string(gAlpha.load() / 100.0f);
@@ -367,15 +468,6 @@ jobs:
             return t;
           }
 
-          void sendQ(JNIEnv *env, jobject activity, bool down, jlong start) {
-            jclass keyCls = env->FindClass("android/view/KeyEvent");
-            jmethodID ctor = env->GetMethodID(keyCls, "<init>", "(JJIIIIIIII)V");
-            jobject ev = env->NewObject(keyCls, ctor, start, uptime(env), (jint)(down ? 0 : 1), (jint)KEY_Q,
-                                        (jint)0, (jint)0, (jint)-1, (jint)0, (jint)0, (jint)0x101);
-            jclass ac = env->GetObjectClass(activity);
-            env->CallBooleanMethod(activity, env->GetMethodID(ac, "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z"), ev);
-          }
-
           // A touch (PE) or a left mouse click (MK). Window.superDispatchTouchEvent skips
           // Activity, so our callbacks do not see it.
           void sendPointer(JNIEnv *env, jobject activity, bool down, jlong start) {
@@ -425,17 +517,15 @@ jobs:
           }
 
 
-          void send(JNIEnv *env, bool q, bool down, jlong start) {
+          void send(JNIEnv *env, bool down, jlong start) {
             env->PushLocalFrame(64);
             if (jobject activity = findActivity(env)) {
-              if (q) sendQ(env, activity, down, start);
-              else sendPointer(env, activity, down, start);
+              sendPointer(env, activity, down, start);
             }
             if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
             env->PopLocalFrame(nullptr);
           }
 
-          int gPipe[2] = {-1, -1};
           std::atomic<int> gSent{0};
           std::atomic<int> gPending{0};   // click commands not yet processed
           std::atomic<bool> gUiReady{false};
@@ -473,6 +563,12 @@ jobs:
             return static_cast<jclass>(env->NewGlobalRef(cls));
           }
 
+          std::string hexColor(int rgb) {
+            char text[10];
+            std::snprintf(text, sizeof(text), "#FF%06X", rgb & 0xFFFFFF);
+            return text;
+          }
+
           // Own CPS counter: clicks the mod sent per second. Move it in the launcher's HUD editor.
           int gShownCps = 0;
 
@@ -489,7 +585,7 @@ jobs:
               c.type = pl::modmenu::DrawCommandType::Text;
               c.x = x; c.y = y + size * 0.9f; // text baseline
               c.size = size;
-              c.color = 0xFFFFFFFF;
+              c.color = (static_cast<std::uint32_t>(gCpsAlpha.load() * 255 / 100) << 24) | gCpsColor.load();
               c.text = "CPS: " + std::to_string(gShownCps);
               cmds.push_back(c);
               pl::modmenu::HudEditorElement e{};
@@ -509,6 +605,17 @@ jobs:
               h.text = "Нажмите на кнопку атаки";
               cmds.push_back(h);
             }
+          #ifndef AC_PC
+            if (gEnabled && gActive && gX < 0 && gPointFrom == 0) {
+              pl::modmenu::DrawCommand h{};
+              h.type = pl::modmenu::DrawCommandType::Text;
+              h.x = -20000.0f; h.y = -20000.0f; h.w = -2.0f;
+              h.size = 36.0f;
+              h.color = 0xFFFFFF00;
+              h.text = "Сначала задайте кнопку атаки в меню";
+              cmds.push_back(h);
+            }
+          #endif
             pl::modmenu::submitDrawCommands(ID, cmds);
             pl::modmenu::submitHudEditorElements(ID, elements);
           }
@@ -543,10 +650,22 @@ jobs:
                 env->ReleaseStringUTFChars(r, c);
               }
           #else
+              const int pick = gPick.exchange(0);
+              if (pick == 1 || pick == 2) {
+                env->CallStaticVoidMethod(cls, env->GetStaticMethodID(cls, "pick", "(Landroid/app/Activity;I)V"),
+                    activity, static_cast<jint>(pick));
+              } else if (pick == 3) {
+                env->CallStaticVoidMethod(cls, env->GetStaticMethodID(cls, "reset", "(Landroid/app/Activity;)V"), activity);
+                gActive = 0;
+                pl::modmenu::unregisterButton(BUTTON);
+                addButton();
+              }
+              if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
               auto r = static_cast<jstring>(env->CallStaticObjectMethod(cls,
-                  env->GetStaticMethodID(cls, "resize", "(Landroid/app/Activity;Ljava/lang/String;FF)Ljava/lang/String;"),
+                  env->GetStaticMethodID(cls, "resize", "(Landroid/app/Activity;Ljava/lang/String;FFZZ)Ljava/lang/String;"),
                   activity, env->NewStringUTF(TITLE), static_cast<jfloat>(gSize.load() / 100.0f),
-                  static_cast<jfloat>(kImageSize ? gAlpha.load() / 100.0f : -1.0f)));
+                  static_cast<jfloat>(gAlpha.load() / 100.0f),
+                  static_cast<jboolean>(kImageSize != 0), static_cast<jboolean>(gActive != 0)));
               if (!env->ExceptionCheck() && r) {
                 const char *c = env->GetStringUTFChars(r, nullptr);
                 if (last != c) { last = c; LOG("size: %s", c); }
@@ -574,11 +693,11 @@ jobs:
                 env->PopLocalFrame(nullptr);
                 continue;
               }
-              const bool down = cmd & 1, q = cmd & 2;
+              const bool down = cmd & 1;
               --gPending;
               env->PushLocalFrame(8);
               if (down) start = uptime(env);
-              send(env, q, down, start);
+              send(env, down, start);
               if (down) ++gSent;
               env->PopLocalFrame(nullptr);
             }
@@ -596,8 +715,8 @@ jobs:
             }
           }
 
-          void post(bool q, bool down) {
-            const char cmd = (down ? 1 : 0) | (q ? 2 : 0);
+          void post(bool down) {
+            const char cmd = down ? 1 : 0;
             if (write(gPipe[1], &cmd, 1) == 1) ++gPending;
             else LOG("queue full");
           }
@@ -613,10 +732,14 @@ jobs:
                 }
                 if (nowMs() - lastStatus >= 2000) {
                   lastStatus = nowMs();
-                  LOG("status v100 ui=%d active=%d enabled=%d mouse=%d key=%d sent=%d", gUiReady.load(), gActive.load(),
+                  LOG("status v120 ui=%d active=%d enabled=%d mouse=%d key=%d sent=%d", gUiReady.load(), gActive.load(),
                       gEnabled.load(), gMouseMask.load(), gKey.load(), gSent.load());
                 }
-                if (!gUiReady || !gActive || !gEnabled || gCaptureFrom != 0 || gPointFrom != 0) {
+                if (!gUiReady || !gActive || !gEnabled || gCaptureFrom != 0 || gPointFrom != 0
+          #ifndef AC_PC
+                    || gX < 0
+          #endif
+                    ) {
                   std::this_thread::sleep_for(std::chrono::milliseconds(5));
                   continue;
                 }
@@ -625,14 +748,9 @@ jobs:
               auto period = std::chrono::microseconds(1000000 / cps);
               auto begin = std::chrono::steady_clock::now();
               if (gPending > 8) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); continue; }
-          #ifdef AC_PC
-              const bool q = gUseQ;
-          #else
-              const bool q = !gAttack;
-          #endif
-              post(q, true);
+          post(true);
               std::this_thread::sleep_until(begin + period / 2);
-              post(q, false);
+              post(false);
               std::this_thread::sleep_until(begin + period);
             }
           }
@@ -660,29 +778,32 @@ jobs:
               attachUi();
               pl::modmenu::ModuleBuilder(ID, TITLE)
                   .modId(getSelf().getId())
-                  .description("Auto clicker")
+                  .description("Автокликер: сам быстро нажимает атаку")
                   .defaultEnabled(true)
                   .onToggle([](std::string_view, bool on) {
                     gEnabled = on;
                     if (!on) { gActive = 0; gCaptureFrom = 0; }
                   })
           #ifdef AC_PC
-                  .config("capture", "Keyboard key (on = bind, off = unbind)", pl::modmenu::ConfigType::Toggle, gKey ? "true" : "false", "", "")
-                  .config("m1", "Bind: left mouse", pl::modmenu::ConfigType::Toggle, (gMouseMask & 2) ? "true" : "false", "", "")
-                  .config("m2", "Bind: right mouse", pl::modmenu::ConfigType::Toggle, (gMouseMask & 4) ? "true" : "false", "", "")
-                  .config("m3", "Bind: wheel click", pl::modmenu::ConfigType::Toggle, (gMouseMask & 8) ? "true" : "false", "", "")
-                  .config("useq", "Use Q key instead", pl::modmenu::ConfigType::Toggle, gUseQ ? "true" : "false", "", "")
+                  .config("capture", "Клавиша: вкл — назначить следующую, выкл — убрать", pl::modmenu::ConfigType::Toggle, gKey ? "true" : "false", "", "")
+                  .config("m1", "Левая кнопка мыши запускает кликер", pl::modmenu::ConfigType::Toggle, (gMouseMask & 2) ? "true" : "false", "", "")
+                  .config("m2", "Правая кнопка мыши запускает кликер", pl::modmenu::ConfigType::Toggle, (gMouseMask & 4) ? "true" : "false", "", "")
+                  .config("m3", "Нажатие колёсика запускает кликер", pl::modmenu::ConfigType::Toggle, (gMouseMask & 8) ? "true" : "false", "", "")
           #else
-                  .config("size", "Button size %", pl::modmenu::ConfigType::SliderInt, std::to_string(gSize.load()), "100", "500")
-                  .config("setpoint", "Set attack button (close menu, wait 3s, tap it)", pl::modmenu::ConfigType::Toggle, "false", "", "")
-                  .config("attack", "Click attack button (off = Q key)", pl::modmenu::ConfigType::Toggle, gAttack ? "true" : "false", "", "")
-                  .config("alpha", "Button opacity", pl::modmenu::ConfigType::SliderInt, std::to_string(gAlpha.load()), "0", "100")
+                  .config("setpoint", "Точка удара: включите, закройте меню, через 3 с нажмите кнопку атаки", pl::modmenu::ConfigType::Toggle, "false", "", "")
+                  .config("pic1", "Картинка кнопки: включите и выберите фото", pl::modmenu::ConfigType::Toggle, "false", "", "")
+                  .config("pic2", "Картинка при нажатии: включите и выберите фото", pl::modmenu::ConfigType::Toggle, "false", "", "")
+                  .config("picreset", "Убрать свои картинки", pl::modmenu::ConfigType::Toggle, "false", "", "")
+                  .config("size", "Размер кнопки кликера, %", pl::modmenu::ConfigType::SliderInt, std::to_string(gSize.load()), "100", "500")
+                  .config("alpha", "Видимость кнопки (0 — невидима)", pl::modmenu::ConfigType::SliderInt, std::to_string(gAlpha.load()), "0", "100")
           #endif
-                  .config("showcps", "Show CPS", pl::modmenu::ConfigType::Toggle, gShowCps ? "true" : "false", "", "")
-                  .config("cpssize", "CPS counter size", pl::modmenu::ConfigType::SliderInt, std::to_string(gCpsSize.load()), "20", "150")
-                  .config("tap", "Press to toggle (off = hold)", pl::modmenu::ConfigType::Toggle, gTap ? "true" : "false", "", "")
-                  .config("mincps", "Min CPS", pl::modmenu::ConfigType::SliderInt, std::to_string(gMin.load()), "5", std::to_string(MAX_CPS))
-                  .config("maxcps", "Max CPS", pl::modmenu::ConfigType::SliderInt, std::to_string(gMax.load()), "5", std::to_string(MAX_CPS))
+                  .config("showcps", "Показывать счётчик кликов в секунду", pl::modmenu::ConfigType::Toggle, gShowCps ? "true" : "false", "", "")
+                  .config("cpssize", "Размер счётчика", pl::modmenu::ConfigType::SliderInt, std::to_string(gCpsSize.load()), "20", "150")
+                  .config("cpsalpha", "Видимость счётчика", pl::modmenu::ConfigType::SliderInt, std::to_string(gCpsAlpha.load()), "0", "100")
+                  .config("cpscolor", "Цвет счётчика", pl::modmenu::ConfigType::Color, hexColor(gCpsColor), "", "")
+                  .config("tap", "Режим: вкл — нажал/нажал, выкл — пока держишь", pl::modmenu::ConfigType::Toggle, gTap ? "true" : "false", "", "")
+                  .config("mincps", "Минимум кликов в секунду", pl::modmenu::ConfigType::SliderInt, std::to_string(gMin.load()), "5", std::to_string(MAX_CPS))
+                  .config("maxcps", "Максимум кликов в секунду", pl::modmenu::ConfigType::SliderInt, std::to_string(gMax.load()), "5", std::to_string(MAX_CPS))
                   .onConfigChanged([](auto, auto key, auto value) {
                     attachUi();
                     std::string k(key), v(value);
@@ -701,14 +822,21 @@ jobs:
                     else if (k == "mincps") gMin = std::clamp(std::atoi(v.c_str()), 5, MAX_CPS);
                     else if (k == "maxcps") gMax = std::clamp(std::atoi(v.c_str()), 5, MAX_CPS);
                     else if (k == "setpoint") { gPointFrom = on ? nowMs() + 3000 : 0; gActive = 0; }
-                    else if (k == "attack") { gAttack = on; gActive = 0; }
+                    else if (k == "pic1" || k == "pic2" || k == "picreset") {
+                      if (on) gPick = k == "pic1" ? 1 : k == "pic2" ? 2 : 3;
+                    }
+                    else if (k == "cpsalpha") { gCpsAlpha = std::clamp(std::atoi(v.c_str()), 0, 100); drawCps(); }
+                    else if (k == "cpscolor") {
+                      // "#AARRGGBB" or "#RRGGBB"; opacity has its own slider
+                      if (!v.empty() && v[0] == '#') gCpsColor = static_cast<int>(std::strtoul(v.c_str() + 1, nullptr, 16) & 0xFFFFFF);
+                      drawCps();
+                    }
                     else if (k == "showcps") { gShowCps = on; drawCps(); }
                     else if (k == "cpssize") { gCpsSize = std::clamp(std::atoi(v.c_str()), 20, 150); drawCps(); }
                     else if (k == "hudPosX") { gCpsX = std::strtof(v.c_str(), nullptr); drawCps(); }
                     else if (k == "hudPosY") { gCpsY = std::strtof(v.c_str(), nullptr); drawCps(); }
                     else if (k == "tap") { gTap = on; gActive = 0; }
-                    else if (k == "useq") { gUseQ = on; gActive = 0; }
-          #ifndef AC_PC
+                    #ifndef AC_PC
                     else if (k == "size") gSize = std::clamp(std::atoi(v.c_str()), 100, 500);
                     else if (k == "alpha") {
                       gAlpha = std::clamp(std::atoi(v.c_str()), 0, 100);
@@ -762,7 +890,7 @@ jobs:
             "type": "preload-native",
             "id": "autoclicker",
             "name": "andROMEDA CLICKER PE",
-            "version": "1.0.0",
+            "version": "1.2.0",
             "entry": "libautoclicker.so",
             "minecraft_versions": [],
             "overwrite_files": [],
@@ -774,7 +902,7 @@ jobs:
             "type": "preload-native",
             "id": "autoclicker_pc",
             "name": "andROMEDA CLICKER MK",
-            "version": "1.0.0",
+            "version": "1.2.0",
             "entry": "libautoclicker_pc.so",
             "minecraft_versions": [],
             "overwrite_files": [],
